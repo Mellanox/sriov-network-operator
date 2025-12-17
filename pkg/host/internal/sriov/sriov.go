@@ -433,6 +433,13 @@ func (s *sriov) DiscoverSriovDevices(storeManager store.ManagerInterface) ([]sri
 					pfVfsByID[pfVf.ID] = pfVf
 				}
 				iface.VFs = append(iface.VFs, s.getVfInfos(context.Background(), vfs, pfNetName, iface.EswitchMode, devices, pfVfsByID)...)
+				devlinkParams, err := s.networkHelper.GetDevlinkDeviceParams(device.Address)
+				if err != nil {
+					log.Log.Error(err, "DiscoverSriovDevices(): unable devlink parameters, skipping",
+						"device", device)
+					continue
+				}
+				iface.DevlinkParams.Params = devlinkParams
 			}
 		}
 		pfList = append(pfList, iface)
@@ -539,6 +546,7 @@ func (s *sriov) configSriovPFDevice(iface *sriovnetworkv1.Interface) error {
 			return err
 		}
 	}
+
 	return nil
 }
 
