@@ -210,6 +210,8 @@ type BridgeInterface interface {
 	DiscoverBridges() (sriovnetworkv1.Bridges, error)
 	// ConfigureBridge configure managed bridges for the host
 	ConfigureBridges(bridgesSpec sriovnetworkv1.Bridges, bridgesStatus sriovnetworkv1.Bridges) error
+	// ConfigureBridgesGrouping configure bridges grouping for the host
+	ConfigureBridgesGrouping(interfaces sriovnetworkv1.Interfaces, name, groupingPolicy string) error
 	// DetachUplinkAndVFRepresentorsFromManagedBridge detaches a PF uplink and all of
 	// its VF representors from a managed bridge.
 	DetachUplinkAndVFRepresentorsFromManagedBridge(pciAddr string) error
