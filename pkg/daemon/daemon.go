@@ -34,11 +34,11 @@ import (
 
 	sriovnetworkv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/consts"
-	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/featuregate"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/helper"
 	hosttypes "github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/host/types"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/platform"
 	plugin "github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/plugins"
+	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/status"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/utils"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/vars"
 )
@@ -54,7 +54,7 @@ type NodeReconciler struct {
 
 	eventRecorder *EventRecorder
 
-	featureGate featuregate.FeatureGate
+	statusPatcher status.Interface
 
 	additionalPlugins []plugin.VendorPlugin
 	mainPlugin        plugin.VendorPlugin
@@ -68,7 +68,7 @@ func New(
 	hostHelpers helper.HostHelpersInterface,
 	platformInterface platform.Interface,
 	er *EventRecorder,
-	featureGates featuregate.FeatureGate,
+	statusPatcher status.Interface,
 ) *NodeReconciler {
 	return &NodeReconciler{
 		client:            client,
@@ -77,7 +77,7 @@ func New(
 
 		lastAppliedGeneration: 0,
 		eventRecorder:         er,
-		featureGate:           featureGates,
+		statusPatcher:         statusPatcher,
 	}
 }
 
@@ -201,7 +201,7 @@ func (dn *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	//TODO: in the case we need to think what to do if we try to apply again or not
 	if err != nil {
 		reqLogger.Error(err, "failed to check systemd status unexpected error")
-		err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusFailed, "unexpected error")
+		err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusFailed, "unexpected error", false, latest)
 		if err != nil {
 			reqLogger.Error(err, "failed to update nodeState status")
 			return ctrl.Result{}, err
@@ -212,35 +212,37 @@ func (dn *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	// if we are on the latest generation make a refresh on the nics
 	if dn.lastAppliedGeneration == latest {
-		isDrifted, err := dn.checkHostStateDrift(ctx, desiredNodeState)
+		isDrifted, err := dn.checkHostStateDrift(ctx, desiredNodeState, latest)
 		if err != nil {
 			reqLogger.Error(err, "failed to refresh host state")
 			return ctrl.Result{}, err
 		}
 
-		// if there are no host state drift changes, and we are on the latest applied policy
-		// we check if we need to publish a new nodeState status if not we requeue
-		if !isDrifted {
+		// A pending drain must finish even if the host drift disappears.
+		if !isDrifted && utils.ObjectHasAnnotation(desiredNodeState, consts.NodeStateDrainAnnotation, consts.DrainIdle) {
 			shouldUpdate := dn.shouldUpdateStatus(current, desiredNodeState)
 			if shouldUpdate {
 				reqLogger.Info("updating nodeState with new host status")
-				err = dn.updateSyncState(ctx, desiredNodeState, desiredNodeState.Status.SyncStatus, desiredNodeState.Status.LastSyncError)
+				err = dn.updateSyncState(ctx, desiredNodeState, desiredNodeState.Status.SyncStatus, desiredNodeState.Status.LastSyncError, false, latest)
 				if err != nil {
 					reqLogger.Error(err, "failed to update nodeState new host status")
 					return ctrl.Result{}, err
 				}
 			}
-			// periodically ensure device plugin is unblocked,
-			// this is required to ensure that device plugin can start in case if it is restarted for some reason
-			if vars.FeatureGate.IsEnabled(consts.BlockDevicePluginUntilConfiguredFeatureGate) &&
-				len(desiredNodeState.Spec.Interfaces) > 0 {
-				devicePluginPods, err := dn.getDevicePluginPodsForNode(ctx)
+			// Periodically unblock the selected provider when configuration is in sync.
+			// DRA always has a wait-for-config init container, independently of
+			// BlockDevicePluginUntilConfiguredFeatureGate, which controls only the device plugin.
+			draEnabled := vars.FeatureGate.IsEnabled(consts.DynamicResourceAllocationFeatureGate)
+			if draEnabled || (vars.FeatureGate.IsEnabled(consts.BlockDevicePluginUntilConfiguredFeatureGate) &&
+				len(desiredNodeState.Spec.Interfaces) > 0) {
+				providerPods, err := dn.getProviderPodsForNode(ctx, draEnabled)
 				if err != nil {
-					reqLogger.Error(err, "failed to get device plugin pods")
+					reqLogger.Error(err, "failed to get provider pods")
 					return ctrl.Result{}, err
 				}
-				if err := dn.tryUnblockDevicePlugin(ctx, desiredNodeState, devicePluginPods); err != nil {
-					reqLogger.Error(err, "failed to unblock device plugin")
+				// DRA also unblocks without interfaces so nodes with no policy can complete rollout.
+				if err := dn.unblockProviderPods(ctx, providerPods); err != nil {
+					reqLogger.Error(err, "failed to unblock provider pods")
 					return ctrl.Result{}, err
 				}
 			}
@@ -250,7 +252,7 @@ func (dn *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	// set sync state to inProgress, but we don't clear the failed status
-	err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusInProgress, desiredNodeState.Status.LastSyncError)
+	err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusInProgress, desiredNodeState.Status.LastSyncError, false, latest)
 	if err != nil {
 		reqLogger.Error(err, "failed to update sync status to inProgress")
 		return ctrl.Result{}, err
@@ -288,7 +290,8 @@ func (dn *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	reqLogger.V(0).Info("aggregated daemon node state requirement",
 		"drain-required", reqDrain, "reboot-required", reqReboot, "disable-drain", vars.DisableDrain)
 
-	// handle drain only if the plugins request drain, or we are already in a draining request state
+	// handle drain whenever the requested changes need a drain, or when the node
+	// is already in the middle of a drain transition.
 	if reqDrain ||
 		!utils.ObjectHasAnnotation(desiredNodeState, consts.NodeStateDrainAnnotationCurrent, consts.DrainIdle) {
 		drainInProcess, err := dn.handleDrain(ctx, desiredNodeState, reqReboot)
@@ -301,6 +304,11 @@ func (dn *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		// drain is still in progress we will still requeue the request in case there is an un-expect state in the draining
 		// this will allow the daemon to try again.
 		if drainInProcess {
+			err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusInProgress, desiredNodeState.Status.LastSyncError, true, latest)
+			if err != nil {
+				reqLogger.Error(err, "failed to update sync status while waiting for drain")
+				return ctrl.Result{}, err
+			}
 			reqLogger.Info("node drain still in progress, requeue")
 			return ctrl.Result{RequeueAfter: consts.DaemonRequeueTime}, nil
 		}
@@ -401,15 +409,15 @@ func (dn *NodeReconciler) CheckSystemdStatus() (*hosttypes.SriovResult, bool, er
 func (dn *NodeReconciler) apply(ctx context.Context, desiredNodeState *sriovnetworkv1.SriovNetworkNodeState, reqReboot bool, sriovResult *hosttypes.SriovResult, appliedGeneration int64) (ctrl.Result, error) {
 	reqLogger := log.FromContext(ctx).WithName("Apply")
 
-	// Restart the device plugin *before* applying configuration if the
-	// BlockDevicePluginUntilConfiguredFeatureGate feature is enabled.
-	// With this gate enabled, the device plugin will remain blocked until it is
-	// explicitly unblocked after configuration (see waitForDevicePluginPodAndTryUnblock).
-	// If the feature gate is not enabled, preserve legacy behavior by
-	// restarting the device plugin *after* configuration is applied.
-	if vars.FeatureGate.IsEnabled(consts.BlockDevicePluginUntilConfiguredFeatureGate) {
-		if err := dn.restartDevicePluginPod(ctx); err != nil {
-			reqLogger.Error(err, "failed to restart device plugin on the node")
+	// DRA always restarts before configuration; its unconditional wait-for-config
+	// init container blocks startup until the daemon unblocks it after configuration.
+	// BlockDevicePluginUntilConfiguredFeatureGate controls only the device plugin:
+	// when enabled it follows the same sequence, otherwise it restarts after configuration.
+	draEnabled := vars.FeatureGate.IsEnabled(consts.DynamicResourceAllocationFeatureGate)
+	blockDevicePlugin := vars.FeatureGate.IsEnabled(consts.BlockDevicePluginUntilConfiguredFeatureGate)
+	if draEnabled || blockDevicePlugin {
+		if err := dn.restartProviderPods(ctx, draEnabled); err != nil {
+			reqLogger.Error(err, "failed to restart provider pods on the node")
 			return ctrl.Result{}, err
 		}
 	}
@@ -434,25 +442,48 @@ func (dn *NodeReconciler) apply(ctx context.Context, desiredNodeState *sriovnetw
 	}
 
 	if reqReboot {
+		rebootsCount, err := dn.hostHelpers.GetRebootCount(desiredNodeState.Generation)
+		if err != nil {
+			reqLogger.Error(err, "failed to read reboot count from disk")
+			return ctrl.Result{}, err
+		}
+		if rebootsCount >= consts.MaxRebootsPerGeneration {
+			reqLogger.Info("maximum reboot retries reached, setting sync status to failed")
+			dn.eventRecorder.SendEvent(ctx, "RebootLimitReached",
+				fmt.Sprintf("reached maximum number of allowed reboots (%d) while trying to configure node", consts.MaxRebootsPerGeneration))
+			err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusFailed,
+				fmt.Sprintf("reached maximum number of allowed reboots (%d) while trying to configure node", consts.MaxRebootsPerGeneration), false, appliedGeneration)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
+		}
+
 		reqLogger.Info("reboot node")
+		if err := dn.hostHelpers.IncrementRebootCounter(desiredNodeState.Generation); err != nil {
+			reqLogger.Error(err, "failed to increment reboot counter")
+			return ctrl.Result{}, err
+		}
 		dn.eventRecorder.SendEvent(ctx, "RebootNode", "Reboot node has been initiated")
 		return ctrl.Result{}, dn.rebootNode()
 	}
 
-	if vars.FeatureGate.IsEnabled(consts.BlockDevicePluginUntilConfiguredFeatureGate) {
-		if len(desiredNodeState.Spec.Interfaces) == 0 {
-			reqLogger.Info("no interfaces in desired state, skipping device plugin wait as device plugin won't be deployed")
-		} else {
-			if err := dn.waitForDevicePluginPodAndTryUnblock(ctx, desiredNodeState); err != nil {
-				reqLogger.Error(err, "failed to wait for device plugin pod to start and try to unblock it")
+	// DRA always waits, including without interfaces. Device-plugin waiting depends
+	// on its blocking gate and configured interfaces; otherwise it restarts after configuration.
+	if draEnabled || blockDevicePlugin {
+		if draEnabled || len(desiredNodeState.Spec.Interfaces) > 0 {
+			if err := dn.waitForProviderPodAndTryUnblock(ctx, draEnabled); err != nil {
+				reqLogger.Error(err, "failed to wait for provider pod and try unblock")
 				return ctrl.Result{}, err
 			}
+		} else {
+			reqLogger.Info("no interfaces in desired state, skipping device plugin wait as device plugin won't be deployed")
 		}
 	} else {
-		// if the feature gate is not enabled we preserver the old behavior
-		// and restart device plugin after configuration is applied
-		if err := dn.restartDevicePluginPod(ctx); err != nil {
-			reqLogger.Error(err, "failed to restart device plugin on the node")
+		// With device-plugin blocking disabled, preserve the legacy behavior of
+		// restarting the device plugin after configuration is applied.
+		if err := dn.restartProviderPods(ctx, draEnabled); err != nil {
+			reqLogger.Error(err, "failed to restart provider pods on the node")
 			return ctrl.Result{}, err
 		}
 	}
@@ -478,9 +509,14 @@ func (dn *NodeReconciler) apply(ctx context.Context, desiredNodeState *sriovnetw
 		return ctrl.Result{}, err
 	}
 
-	err = dn.updateSyncState(ctx, desiredNodeState, syncStatus, lastSyncError)
+	err = dn.updateSyncState(ctx, desiredNodeState, syncStatus, lastSyncError, false, appliedGeneration)
 	if err != nil {
 		reqLogger.Error(err, "failed to update sync status")
+		return ctrl.Result{}, err
+	}
+
+	if err := dn.hostHelpers.ResetRebootCounter(appliedGeneration); err != nil {
+		reqLogger.Error(err, "failed to reset reboot counter")
 		return ctrl.Result{}, err
 	}
 
@@ -492,20 +528,16 @@ func (dn *NodeReconciler) apply(ctx context.Context, desiredNodeState *sriovnetw
 	return ctrl.Result{RequeueAfter: consts.DaemonRequeueTime}, nil
 }
 
-// tryUnblockDevicePlugin checks if the device plugin can be unblocked
-func (dn *NodeReconciler) tryUnblockDevicePlugin(ctx context.Context,
-	desiredNodeState *sriovnetworkv1.SriovNetworkNodeState, devicePluginPods []corev1.Pod) error {
-	funcLog := log.Log.WithName("tryUnblockDevicePlugin")
-	funcLog.Info("check if we need to remove the wait-for-config annotation")
-	// we want to unblock the device plugin only if the desired state contains configuration for the interfaces
-	if len(desiredNodeState.Spec.Interfaces) == 0 {
-		funcLog.Info("desired node state has no interfaces, keep the wait-for-config annotation")
-		return nil
-	}
-	for _, pod := range devicePluginPods {
+// unblockProviderPods removes the shared wait-for-config annotation from provider pods.
+// Callers decide whether their provider can be unblocked for the desired node state.
+func (dn *NodeReconciler) unblockProviderPods(ctx context.Context, pods []corev1.Pod) error {
+	funcLog := log.FromContext(ctx).WithName("unblockProviderPods")
+	funcLog.Info("removing the wait-for-config annotation from provider pods")
+	for _, pod := range pods {
 		if err := utils.RemoveAnnotationFromObject(ctx, &pod,
 			consts.DevicePluginWaitConfigAnnotation, dn.client); err != nil {
-			return fmt.Errorf("failed to remove %s annotation from pod: %w", consts.DevicePluginWaitConfigAnnotation, err)
+			return fmt.Errorf("failed to remove %s annotation from pod %s/%s: %w",
+				consts.DevicePluginWaitConfigAnnotation, pod.Namespace, pod.Name, err)
 		}
 	}
 	return nil
@@ -513,10 +545,10 @@ func (dn *NodeReconciler) tryUnblockDevicePlugin(ctx context.Context,
 
 // checkHostStateDrift returns true if the node state drifted from the nodeState policy
 // Check if there is a change in the host network interfaces that require a reconfiguration by the daemon
-func (dn *NodeReconciler) checkHostStateDrift(ctx context.Context, desiredNodeState *sriovnetworkv1.SriovNetworkNodeState) (bool, error) {
+func (dn *NodeReconciler) checkHostStateDrift(ctx context.Context, desiredNodeState *sriovnetworkv1.SriovNetworkNodeState, generation int64) (bool, error) {
 	funcLog := log.Log.WithName("checkHostStateDrift()")
 	// Skip when SriovNetworkNodeState object has just been created.
-	if desiredNodeState.GetGeneration() == 1 && len(desiredNodeState.Spec.Interfaces) == 0 {
+	if generation == 1 && len(desiredNodeState.Spec.Interfaces) == 0 {
 		err := dn.hostHelpers.ClearPCIAddressFolder()
 		if err != nil {
 			funcLog.Error(err, "failed to clear the PCI address configuration")
@@ -527,7 +559,7 @@ func (dn *NodeReconciler) checkHostStateDrift(ctx context.Context, desiredNodeSt
 			"name", desiredNodeState.Name)
 		if desiredNodeState.Status.SyncStatus != consts.SyncStatusSucceeded ||
 			desiredNodeState.Status.LastSyncError != "" {
-			err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusSucceeded, "")
+			err = dn.updateSyncState(ctx, desiredNodeState, consts.SyncStatusSucceeded, "", false, generation)
 		}
 		return false, err
 	}
@@ -648,131 +680,129 @@ func (dn *NodeReconciler) handleDrain(ctx context.Context, desiredNodeState *sri
 	return true, dn.annotate(ctx, desiredNodeState, annotation)
 }
 
-// getDevicePluginPods returns the device plugin pods running on this node
-func (dn *NodeReconciler) getDevicePluginPodsForNode(ctx context.Context) ([]corev1.Pod, error) {
-	funcLog := log.Log.WithName("getDevicePluginPodsForNode")
+// getProviderPodsForNode returns the selected provider's pods running on this node.
+func (dn *NodeReconciler) getProviderPodsForNode(ctx context.Context, draEnabled bool) ([]corev1.Pod, error) {
+	app := "sriov-device-plugin"
+	if draEnabled {
+		app = "sriov-dra-driver"
+	}
 	pods := &corev1.PodList{}
 	err := dn.client.List(ctx, pods, &client.ListOptions{
 		Namespace: vars.Namespace, Raw: &metav1.ListOptions{
-			LabelSelector: "app=sriov-device-plugin",
+			LabelSelector: "app=" + app,
 			FieldSelector: "spec.nodeName=" + vars.NodeName,
 		}})
 	if err != nil {
-		funcLog.Error(err, "failed to list device plugin pods")
-		return []corev1.Pod{}, err
-	}
-	if len(pods.Items) == 0 {
-		return []corev1.Pod{}, nil
+		return nil, fmt.Errorf("list %s pods in namespace %s on node %s: %w",
+			app, vars.Namespace, vars.NodeName, err)
 	}
 	return pods.Items, nil
 }
 
-// restartDevicePluginPod restarts the device plugin pod on the specified node.
-//
-// The function checks if the pod exists, deletes it if found, and waits for it to be deleted successfully.
-func (dn *NodeReconciler) restartDevicePluginPod(ctx context.Context) error {
-	funcLog := log.Log.WithName("restartDevicePluginPod")
-	funcLog.V(2).Info("try to restart device plugin pod")
-	devicePluginPods, err := dn.getDevicePluginPodsForNode(ctx)
-	if err != nil {
-		return err
-	}
-	if len(devicePluginPods) == 0 {
-		funcLog.V(2).Info("no device plugin pods found during restart attempt")
+// restartPods deletes the given pods and waits until each is gone or recreated by its DaemonSet.
+func (dn *NodeReconciler) restartPods(ctx context.Context, component string, pods []corev1.Pod) error {
+	funcLog := log.FromContext(ctx).WithName("restartPods")
+	funcLog.V(2).Info("try to restart pods", "component", component)
+	if len(pods) == 0 {
+		funcLog.V(2).Info("no pods found during restart attempt", "component", component)
 		return nil
 	}
-	for _, pod := range devicePluginPods {
+	for _, pod := range pods {
 		podUID := pod.UID
-		funcLog.V(2).Info("Found device plugin pod, deleting it",
-			"pod-name", pod.Name, "pod-uid", podUID)
-		err = dn.client.Delete(ctx, &pod)
+		funcLog.V(2).Info("Found pod, deleting it",
+			"component", component, "pod-name", pod.Name, "pod-uid", podUID)
+		err := dn.client.Delete(ctx, &pod)
 		if errors.IsNotFound(err) {
-			funcLog.Info("pod to delete not found")
+			funcLog.Info("pod to delete not found", "component", component)
 			continue
 		}
 		if err != nil {
-			funcLog.Error(err, "Failed to delete device plugin pod")
-			return err
+			funcLog.Error(err, "Failed to delete pod", "component", component)
+			return fmt.Errorf("delete %s pod %s/%s: %w", component, pod.Namespace, pod.Name, err)
 		}
 		newPod := &corev1.Pod{}
 		if err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 			err := dn.client.Get(ctx, client.ObjectKeyFromObject(&pod), newPod)
 			if errors.IsNotFound(err) {
-				funcLog.Info("device plugin pod exited")
+				funcLog.Info("pod exited", "component", component)
 				return true, nil
 			}
 			if err != nil {
-				return false, fmt.Errorf("failed to get device plugin pod: %w", err)
+				return false, fmt.Errorf("failed to get %s pod: %w", component, err)
 			}
 			// Check if the pod was recreated (different UID means it's a new pod)
 			if newPod.UID != podUID {
-				funcLog.Info("device plugin pod was recreated",
-					"old-uid", podUID, "new-uid", newPod.UID)
+				funcLog.Info("pod was recreated",
+					"component", component, "old-uid", podUID, "new-uid", newPod.UID)
 				return true, nil
 			}
-			funcLog.Info("waiting for device plugin pod to exit",
-				"pod-name", pod.Name, "pod-uid", newPod.UID)
+			funcLog.Info("waiting for pod to exit",
+				"component", component, "pod-name", pod.Name, "pod-uid", newPod.UID)
 			return false, nil
 		}); err != nil {
 			if stdErrors.Is(err, context.DeadlineExceeded) {
-				err = fmt.Errorf("timed out waiting for device plugin pod to restart: pod=%s uid=%s: %w", pod.Name, podUID, err)
+				err = fmt.Errorf("timed out waiting for %s pod to restart: pod=%s uid=%s: %w",
+					component, pod.Name, podUID, err)
 			}
-			funcLog.Error(err, "failed to wait device plugin pod to exit")
+			funcLog.Error(err, "failed to wait for pod to exit", "component", component)
 			return err
 		}
 	}
 	return nil
 }
 
-// waitForDevicePluginPodAndTryUnblock waits for the new device plugin pod to start and set the wait-for-config annotation. This allows us to unblock
-// the new device plugin instance within the same reconciliation loop without needing to wait
-// for the periodic check. We expect to have at least one device plugin pod for the node.
-func (dn *NodeReconciler) waitForDevicePluginPodAndTryUnblock(ctx context.Context, desiredNodeState *sriovnetworkv1.SriovNetworkNodeState) error {
-	funcLog := log.Log.WithName("waitForDevicePluginPodAndTryUnblock")
-	funcLog.Info("waiting for device plugin to set wait-for-config annotation", "annotation", consts.DevicePluginWaitConfigAnnotation)
-	var devicePluginPods []corev1.Pod
+// restartProviderPods restarts the selected provider's pods on this node.
+func (dn *NodeReconciler) restartProviderPods(ctx context.Context, draEnabled bool) error {
+	pods, err := dn.getProviderPodsForNode(ctx, draEnabled)
+	if err != nil {
+		return err
+	}
+	component := "SR-IOV device plugin"
+	if draEnabled {
+		component = "DRA driver SR-IOV"
+	}
+	return dn.restartPods(ctx, component, pods)
+}
+
+// waitForProviderPodAndTryUnblock waits for a selected provider pod to set the
+// wait-for-config annotation, then unblocks the pods in the same reconciliation.
+// Callers decide whether the provider should wait based on its mode and configured interfaces.
+func (dn *NodeReconciler) waitForProviderPodAndTryUnblock(ctx context.Context, draEnabled bool) error {
+	funcLog := log.FromContext(ctx).WithName("waitForProviderPodAndTryUnblock")
+	funcLog.Info("waiting for provider pod to set wait-for-config annotation", "annotation", consts.DevicePluginWaitConfigAnnotation)
+	var providerPods []corev1.Pod
 	err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true,
 		func(ctx context.Context) (bool, error) {
 			var err error
-			devicePluginPods, err = dn.getDevicePluginPodsForNode(ctx)
+			providerPods, err = dn.getProviderPodsForNode(ctx, draEnabled)
 			if err != nil {
-				funcLog.Error(err, "failed to get device plugin pod while waiting for a new pod to start")
+				funcLog.Error(err, "failed to get provider pods while waiting")
 				return false, err
 			}
-			if len(devicePluginPods) == 0 {
-				funcLog.V(2).Info("no device plugin pods found while waiting for a new pod to start")
+			if len(providerPods) == 0 {
+				funcLog.V(2).Info("no provider pods found while waiting")
 				return false, nil
 			}
-			for _, pod := range devicePluginPods {
-				// Wait for at least one device plugin pod to have the wait-for-config annotation.
-				// Usually there's only one device plugin pod per node, but unmanaged (by the operator) pods
-				// may also match our selector. Since unmanaged pods won't have this annotation,
-				// we only require one pod (the managed one) to have it.
+			for _, pod := range providerPods {
+				// At least one pod must be waiting. Unmanaged provider pods can
+				// also match the selector but do not carry this annotation.
 				if utils.ObjectHasAnnotationKey(&pod, consts.DevicePluginWaitConfigAnnotation) {
-					funcLog.Info("wait-for-config annotation found on pod",
-						"pod", pod.Name)
+					funcLog.Info("wait-for-config annotation found on pod", "pod", pod.Name)
 					return true, nil
 				}
 			}
-			funcLog.V(2).Info("waiting for new device plugin pod to have wait-for-config annotation")
+			funcLog.V(2).Info("waiting for provider pod to have wait-for-config annotation")
 			return false, nil
 		})
 	if err != nil {
 		if !stdErrors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		// If annotation is not found within the timeout, log a warning and proceed.
-		// The device plugin pod will be unblocked by the periodic check logic in tryUnblockDevicePlugin.
-		funcLog.Info("WARNING: device plugin pod with wait-for-config annotation not found within timeout")
+		// The periodic check in Reconcile will unblock pods that appear after the timeout.
+		funcLog.Info("WARNING: provider pod with wait-for-config annotation not found within timeout")
 		return nil
 	}
-	if len(devicePluginPods) > 0 {
-		// try to unblock all device plugin pods we retrieved with the latest loop iteration
-		if err := dn.tryUnblockDevicePlugin(ctx, desiredNodeState, devicePluginPods); err != nil {
-			return err
-		}
-	}
-	return nil
+	return dn.unblockProviderPods(ctx, providerPods)
 }
 
 // rebootNode Reboots the node by executing a systemd-run command

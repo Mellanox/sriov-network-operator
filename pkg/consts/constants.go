@@ -47,7 +47,8 @@ type TLSConfig struct {
 }
 
 const (
-	SriovNetworkOperatorIdentifier = "sriov-network-operator"
+	SriovNetworkOperatorIdentifier     = "sriov-network-operator"
+	SriovNetworkConfigDaemonIdentifier = "sriov-network-config-daemon"
 
 	Chroot = "/host"
 	Host   = "/host"
@@ -68,15 +69,32 @@ const (
 	OperatorWebHookName                = "sriov-operator-webhook-config"
 	DeprecatedOperatorWebHookName      = "operator-webhook-config"
 	PluginPath                         = "./bindata/manifests/plugins"
-	DaemonPath                         = "./bindata/manifests/daemon"
-	DefaultPolicyName                  = "default"
-	ConfigMapName                      = "device-plugin-config"
-	DaemonSet                          = "DaemonSet"
-	Role                               = "Role"
-	RoleBinding                        = "RoleBinding"
-	ServiceAccount                     = "ServiceAccount"
-	DPConfigFileName                   = "config.json"
-	OVSHWOLMachineConfigNameSuffix     = "ovs-hw-offload"
+	DRADriverPath                      = "./bindata/manifests/dra-driver"
+
+	// DRA bindata resource names — keep in sync with bindata/manifests/dra-driver/.
+	DRADriverDaemonSetName            = "sriov-dra-driver"
+	DRADriverServiceAccountName       = "sriov-dra-driver"
+	DRADriverClusterRBACName          = "sriov-dra-driver"
+	DRADriverSCCRoleName              = "sriov-dra-driver-scc"
+	DRADriverSCCRoleBindingName       = "sriov-dra-driver-scc"
+	DRADriverPodAccessRoleName        = "sriov-dra-driver-pod-access"
+	DRADriverPodAccessRoleBindingName = "sriov-dra-driver-pod-access"
+	DRADriverBaseDeviceClassName      = "sriovnetwork.k8snetworkplumbingwg.io"
+	DRAGeneratedByLabel               = "sriovnetwork.openshift.io/generated-by"
+	DRADeviceClassResourceNameLabel   = "sriovnetwork.openshift.io/resource-name"
+	DRASriovResourcePolicyNodeLabel   = "sriovnetwork.openshift.io/node"
+	DRAResourcePoolLabel              = "sriovnetwork.openshift.io/resource-pool"
+	DRAResourceNameAttributeKey       = "k8s.cni.cncf.io/resourceName"
+
+	DaemonPath                     = "./bindata/manifests/daemon"
+	DefaultPolicyName              = "default"
+	ConfigMapName                  = "device-plugin-config"
+	DaemonSet                      = "DaemonSet"
+	Role                           = "Role"
+	RoleBinding                    = "RoleBinding"
+	ServiceAccount                 = "ServiceAccount"
+	DPConfigFileName               = "config.json"
+	OVSHWOLMachineConfigNameSuffix = "ovs-hw-offload"
 
 	LinkTypeEthernet   = "ether"
 	LinkTypeInfiniband = "infiniband"
@@ -110,6 +128,12 @@ const (
 	SriovDevicePluginLabel         = "sriovnetwork.openshift.io/device-plugin"
 	SriovDevicePluginLabelEnabled  = "Enabled"
 	SriovDevicePluginLabelDisabled = "Disabled"
+	// NodeStatePolicyRevisionsAnnotation records a SriovNetworkNodePolicy UID and generation on
+	// a NodeState.
+	NodeStatePolicyRevisionsAnnotation = "sriovnetwork.openshift.io/policy-revisions"
+	// PoolRevisionAnnotation records a SriovNetworkPoolConfig UID and generation on
+	// a NodeState or an offload MachineConfig.
+	PoolRevisionAnnotation = "sriovnetwork.openshift.io/pool-revision"
 
 	NodeDrainAnnotation                = "sriovnetwork.openshift.io/state"
 	NodeStateDrainAnnotation           = "sriovnetwork.openshift.io/desired-state"
@@ -119,6 +143,7 @@ const (
 	DrainIdle                          = "Idle"
 	DrainRequired                      = "Drain_Required"
 	RebootRequired                     = "Reboot_Required"
+	MaxRebootsPerGeneration            = 5
 	Draining                           = "Draining"
 	DrainComplete                      = "DrainComplete"
 
@@ -195,6 +220,7 @@ const (
 	SriovSystemdResultPath        = SriovConfBasePath + "/sriov-interface-result.yaml"
 	SriovSystemdSupportedNicPath  = SriovConfBasePath + "/sriov-supported-nics-ids.yaml"
 	SriovSystemdServiceBinaryPath = "/var/lib/sriov/sriov-network-config-daemon"
+	SriovRebootTrackerFilePath    = "/var/lib/sriov/reboot-tracker.yaml"
 
 	SriovServiceBasePath        = "/etc/systemd/system"
 	SriovServicePath            = SriovServiceBasePath + "/sriov-config.service"
@@ -220,6 +246,15 @@ const (
 	// MellanoxFirmwareResetFeatureGate: enables the firmware reset via mstfwreset before a reboot
 	MellanoxFirmwareResetFeatureGate = "mellanoxFirmwareReset"
 
+	// DynamicResourceAllocationFeatureGate: enables DRA driver instead of device plugin
+	DynamicResourceAllocationFeatureGate = "dynamicResourceAllocation"
+
 	// The path to the file on the host filesystem that contains the IB GUID distribution for IB VFs
 	InfinibandGUIDConfigFilePath = SriovConfBasePath + "/infiniband/guids"
 )
+
+// DRAOperatorLabels identifies DRA objects managed by this operator. Treat this
+// as immutable: clone it before assigning it to object metadata and adding labels.
+var DRAOperatorLabels = map[string]string{
+	DRAGeneratedByLabel: SriovNetworkOperatorIdentifier,
+}

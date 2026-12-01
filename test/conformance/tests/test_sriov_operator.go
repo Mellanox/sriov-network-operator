@@ -291,49 +291,67 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 
 				waitForNetAttachDef("test-apivolnetwork", namespaces.Test)
 
+				assertHugepageInjection := func(g Gomega, admittedPod *corev1.Pod) {
+					var downwardVolume *corev1.Volume
+					for _, v := range admittedPod.Spec.Volumes {
+						if v.Name == volumePodNetInfo {
+							downwardVolume = v.DeepCopy()
+							break
+						}
+					}
+
+					// In the DownwardAPI the resource injector rename the hugepage size with underscores
+					// example hugepages-1Gi -> hugepages_1Gi
+					result := strings.Replace(hugepagesName, "-", "_", 1)
+					if len(result) > 0 {
+						result = result[:len(result)-1]
+					}
+
+					g.Expect(downwardVolume).ToNot(BeNil(), "Downward volume not found")
+					g.Expect(downwardVolume.DownwardAPI).ToNot(BeNil(), "Downward api not found in volume")
+					g.Expect(downwardVolume.DownwardAPI.Items).To(SatisfyAll(
+						ContainElement(MatchFields(IgnoreExtras, Fields{
+							"Path": Equal(fmt.Sprintf("%s_request_test", result)),
+							"ResourceFieldRef": PointTo(MatchFields(IgnoreExtras, Fields{
+								"ContainerName": Equal("test"),
+								"Resource":      Equal(fmt.Sprintf("requests.%s", hugepagesName)),
+							})),
+						})), ContainElement(MatchFields(IgnoreExtras, Fields{
+							"Path": Equal(fmt.Sprintf("%s_limit_test", result)),
+							"ResourceFieldRef": PointTo(MatchFields(IgnoreExtras, Fields{
+								"ContainerName": Equal("test"),
+								"Resource":      Equal(fmt.Sprintf("limits.%s", hugepagesName)),
+							})),
+						})), ContainElement(MatchFields(IgnoreExtras, Fields{
+							"Path": Equal("annotations"),
+							"FieldRef": PointTo(MatchFields(IgnoreExtras, Fields{
+								"APIVersion": Equal("v1"),
+								"FieldPath":  Equal("metadata.annotations"),
+							})),
+						}))))
+				}
+
 				podDefinition := pod.RedefineWithHugepages(pod.DefineWithNetworks([]string{sriovNetwork.Name}), hugepagesName, hupagesAmount)
+				By("Waiting for the resource injector to load its hugepage configuration")
+				// A Ready injector can still be waiting for its first ConfigMap poll after
+				// a restart. Probe admission without creating pods until injection is active.
+				// TODO: Remove this dry-run probe and use Eventually on the real pod creation
+				// when consts.ResourceInjectorMatchConditionFeatureGate defaults to true,
+				// which will block pod creation while the webhook is not ready.
+				probeCtx, cancelProbe := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancelProbe()
+				Eventually(probeCtx, func(g Gomega) {
+					admittedPod, err := clients.Pods(namespaces.Test).Create(probeCtx, podDefinition.DeepCopy(), metav1.CreateOptions{
+						DryRun: []string{metav1.DryRunAll},
+					})
+					g.Expect(err).ToNot(HaveOccurred())
+					assertHugepageInjection(g, admittedPod)
+				}, 2*time.Minute, time.Second).Should(Succeed())
+				cancelProbe()
+
 				created, err := clients.Pods(namespaces.Test).Create(context.Background(), podDefinition, metav1.CreateOptions{})
 				Expect(err).ToNot(HaveOccurred())
-
-				runningPod := waitForPodRunning(created)
-
-				var downwardVolume *corev1.Volume
-				for _, v := range runningPod.Spec.Volumes {
-					if v.Name == volumePodNetInfo {
-						downwardVolume = v.DeepCopy()
-						break
-					}
-				}
-
-				// In the DownwardAPI the resource injector rename the hugepage size with underscores
-				// example hugepages-1Gi -> hugepages_1Gi
-				result := strings.Replace(hugepagesName, "-", "_", 1)
-				if len(result) > 0 {
-					result = result[:len(result)-1]
-				}
-
-				Expect(downwardVolume).ToNot(BeNil(), "Downward volume not found")
-				Expect(downwardVolume.DownwardAPI).ToNot(BeNil(), "Downward api not found in volume")
-				Expect(downwardVolume.DownwardAPI.Items).To(SatisfyAll(
-					ContainElement(MatchFields(IgnoreExtras, Fields{
-						"Path": Equal(fmt.Sprintf("%s_request_test", result)),
-						"ResourceFieldRef": PointTo(MatchFields(IgnoreExtras, Fields{
-							"ContainerName": Equal("test"),
-							"Resource":      Equal(fmt.Sprintf("requests.%s", hugepagesName)),
-						})),
-					})), ContainElement(MatchFields(IgnoreExtras, Fields{
-						"Path": Equal(fmt.Sprintf("%s_limit_test", result)),
-						"ResourceFieldRef": PointTo(MatchFields(IgnoreExtras, Fields{
-							"ContainerName": Equal("test"),
-							"Resource":      Equal(fmt.Sprintf("limits.%s", hugepagesName)),
-						})),
-					})), ContainElement(MatchFields(IgnoreExtras, Fields{
-						"Path": Equal("annotations"),
-						"FieldRef": PointTo(MatchFields(IgnoreExtras, Fields{
-							"APIVersion": Equal("v1"),
-							"FieldPath":  Equal("metadata.annotations"),
-						})),
-					}))))
+				assertHugepageInjection(NewGomegaWithT(GinkgoT()), waitForPodRunning(created))
 			})
 		})
 
@@ -1132,9 +1150,12 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 					node = sriovInfos.Nodes[0]
 					sriovDeviceList, err := sriovInfos.FindSriovDevices(node)
 					Expect(err).ToNot(HaveOccurred())
-					unusedSriovDevices, err := findUnusedSriovDevices(node, sriovDeviceList)
+					unusedSriovDevices, err := cluster.FindUnusedSriovDevices(clients, node, namespaces.Test, sriovDeviceList, false)
 					if err != nil {
 						Skip(err.Error())
+					}
+					if len(unusedSriovDevices) == 0 {
+						Skip("unused sriov devices not found")
 					}
 					intf = unusedSriovDevices[0]
 					By("Using device " + intf.Name + " on node " + node)
@@ -1278,6 +1299,7 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 					return err
 				}, 1*time.Minute, time.Second).ShouldNot(HaveOccurred())
 
+				WaitForSRIOVStable()
 				Eventually(func() int64 {
 					testedNode, err := clients.CoreV1Interface.Nodes().Get(context.Background(), node, metav1.GetOptions{})
 					Expect(err).ToNot(HaveOccurred())
@@ -1306,6 +1328,7 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 					return err
 				}, 2*time.Minute, time.Second).ShouldNot(HaveOccurred())
 
+				WaitForSRIOVStable()
 				Eventually(func() int64 {
 					testedNode, err := clients.CoreV1Interface.Nodes().Get(context.Background(), node, metav1.GetOptions{})
 					Expect(err).ToNot(HaveOccurred())
@@ -1357,6 +1380,7 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 				sriovPolicy, err := network.CreateSriovPolicy(clients, "test-policy-", operatorNamespace, nic.Name, node, numVfs, resourceName, "netdevice")
 				Expect(err).ToNot(HaveOccurred())
 
+				WaitForSRIOVStable()
 				Eventually(func() int64 {
 					testedNode, err := clients.CoreV1Interface.Nodes().Get(context.Background(), node, metav1.GetOptions{})
 					Expect(err).ToNot(HaveOccurred())
@@ -1425,9 +1449,12 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 					node = sriovInfos.Nodes[0]
 					sriovDeviceList, err := sriovInfos.FindSriovDevices(node)
 					Expect(err).ToNot(HaveOccurred())
-					unusedSriovDevices, err := findUnusedSriovDevices(node, sriovDeviceList)
+					unusedSriovDevices, err := cluster.FindUnusedSriovDevices(clients, node, namespaces.Test, sriovDeviceList, false)
 					if err != nil {
 						Skip(err.Error())
+					}
+					if len(unusedSriovDevices) == 0 {
+						Skip("unused sriov devices not found")
 					}
 					intf = unusedSriovDevices[0]
 					By("Using device " + intf.Name + " on node " + node)
@@ -1630,6 +1657,10 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 			})
 
 			It("should remove interface configuration from host even after reboot", func() {
+				node, err := clients.CoreV1Interface.Nodes().Get(context.Background(), testNode, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				oldBootID := node.Status.NodeInfo.BootID
+				Expect(oldBootID).ToNot(BeEmpty())
 				By("force rebooting the node")
 				_, errOutput, err := runCommandOnConfigDaemon(testNode, "chroot", "/host", "reboot")
 				Expect(err).ToNot(HaveOccurred(), errOutput)
@@ -1637,8 +1668,13 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 				err = clients.Delete(context.Background(), policy)
 				Expect(err).ToNot(HaveOccurred())
 
-				By("waiting for node to be not ready")
-				waitForNodeCondition(testNode, corev1.NodeReady, corev1.ConditionUnknown)
+				// A fast reboot can finish before the node controller reports Unknown.
+				By("waiting for the node to report a new boot ID")
+				Eventually(func(g Gomega) string {
+					node, err := clients.CoreV1Interface.Nodes().Get(context.Background(), testNode, metav1.GetOptions{})
+					g.Expect(err).ToNot(HaveOccurred())
+					return node.Status.NodeInfo.BootID
+				}, waitingTime, time.Second).Should(And(Not(BeEmpty()), Not(Equal(oldBootID))))
 
 				By("waiting for node to be ready")
 				waitForNodeCondition(testNode, corev1.NodeReady, corev1.ConditionTrue)
@@ -1732,7 +1768,7 @@ func findMainSriovDevice(executorPod *corev1.Pod, sriovDevices []*sriovv1.Interf
 	routes := strings.Split(stdout, "\n")
 
 	for _, device := range sriovDevices {
-		if isDefaultRouteInterface(device.Name, routes) {
+		if cluster.IsDefaultRouteInterface(device.Name, routes) {
 			fmt.Println("Chosen ", device.Name, " as it is the default gw")
 			return device
 		}
@@ -1750,49 +1786,6 @@ func findMainSriovDevice(executorPod *corev1.Pod, sriovDevices []*sriovv1.Interf
 	}
 
 	return nil
-}
-
-func findUnusedSriovDevices(testNode string, sriovDevices []*sriovv1.InterfaceExt) ([]*sriovv1.InterfaceExt, error) {
-	createdPod := createCustomTestPod(testNode, []string{}, true, nil)
-	filteredDevices := []*sriovv1.InterfaceExt{}
-	stdout, _, err := pod.ExecCommand(clients, createdPod, "ip", "route")
-	Expect(err).ToNot(HaveOccurred())
-	routes := strings.Split(stdout, "\n")
-
-	for _, device := range sriovDevices {
-		if isDefaultRouteInterface(device.Name, routes) {
-			continue
-		}
-		stdout, stderr, err := pod.ExecCommand(clients, createdPod, "ip", "link", "show", device.Name)
-		if err != nil {
-			fmt.Printf("Can't query link state for device [%s]: %s", device.Name, err.Error())
-			continue
-		}
-
-		if len(stdout) == 0 {
-			fmt.Printf("Can't query link state for device [%s]: stderr:[%s]", device.Name, stderr)
-			continue
-		}
-
-		if strings.Contains(stdout, "master ovs-system") {
-			continue // The interface is not active
-		}
-
-		filteredDevices = append(filteredDevices, device)
-	}
-	if len(filteredDevices) == 0 {
-		return nil, fmt.Errorf("unused sriov devices not found")
-	}
-	return filteredDevices, nil
-}
-
-func isDefaultRouteInterface(intfName string, routes []string) bool {
-	for _, route := range routes {
-		if strings.HasPrefix(route, "default") && strings.Contains(route, "dev "+intfName) {
-			return true
-		}
-	}
-	return false
 }
 
 func findNoCarrierSriovDevices(testNode string, sriovDevices []*sriovv1.InterfaceExt) ([]*sriovv1.InterfaceExt, error) {
@@ -2002,31 +1995,43 @@ func pingPod(ip string, nodeSelector string, sriovNetworkAttachment string) {
 	}, 3*time.Minute, 1*time.Second).Should(Equal(corev1.PodSucceeded))
 }
 
+// WaitForSRIOVStable waits for current policy generations and node and daemon readiness.
 func WaitForSRIOVStable() {
-	// This used to be to check for sriov not to be stable first,
-	// then stable. The issue is that if no configuration is applied, then
-	// the status won't never go to not stable and the test will fail.
-	// TODO: find a better way to handle this scenario
-
-	time.Sleep((10 + snoTimeoutMultiplier*20) * time.Second)
-
 	fmt.Println("Waiting for the sriov state to stable")
+
+	// Allow policy-deletion cleanup and daemon rollouts to start before declaring stability.
+	var stableSince time.Time
+	requiredStableDuration := 5 * time.Second
+
 	Eventually(func(g Gomega) {
-		res, err := cluster.SriovStable(operatorNamespace, clients)
+		clusterReady, err := cluster.IsClusterStable(clients)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(res).To(BeTrue())
+		if !clusterReady {
+			stableSince = time.Time{}
+			g.Expect(clusterReady).To(BeTrue(), "cluster nodes not yet stable")
+			return
+		}
+
+		stable, err := cluster.SriovStable(operatorNamespace, clients)
+		g.Expect(err).ToNot(HaveOccurred())
+		if !stable {
+			stableSince = time.Time{}
+			g.Expect(stable).To(BeTrue(), "SR-IOV conditions not yet stable")
+			return
+		}
+
+		if stableSince.IsZero() {
+			stableSince = time.Now()
+		}
+
+		g.Expect(time.Since(stableSince) >= requiredStableDuration).To(BeTrue(),
+			"conditions stable for %v, need %v", time.Since(stableSince), requiredStableDuration)
 	}, waitingTime, 1*time.Second).Should(Succeed(), func() string {
-		return "SR-IOV Operator is not stable" +
+		return "SR-IOV Operator is not stable\n" +
 			k8sreporter.SriovNetworkNodeStatesSummary(clients) +
 			k8sreporter.Events(clients, operatorNamespace)
 	})
 	fmt.Println("Sriov state is stable")
-
-	Eventually(func() bool {
-		isClusterReady, err := cluster.IsClusterStable(clients)
-		Expect(err).ToNot(HaveOccurred())
-		return isClusterReady
-	}, waitingTime, 1*time.Second).Should(BeTrue())
 }
 
 func findInterface(sriovInfos *cluster.EnabledNodes, node string) *sriovv1.InterfaceExt { // For the context of tests is better to use a Mellanox card
@@ -2083,6 +2088,10 @@ func createVanillaNetworkPolicy(node string, sriovInfos *cluster.EnabledNodes, n
 }
 
 func getConfigDaemonPod(nodeName string) (*corev1.Pod, error) {
+	return getConfigDaemonPodWithContext(context.Background(), nodeName)
+}
+
+func getConfigDaemonPodWithContext(ctx context.Context, nodeName string) (*corev1.Pod, error) {
 	pods := &corev1.PodList{}
 	label, err := labels.Parse("app=sriov-network-config-daemon")
 	if err != nil {
@@ -2092,7 +2101,7 @@ func getConfigDaemonPod(nodeName string) (*corev1.Pod, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = clients.List(context.Background(), pods, &runtimeclient.ListOptions{Namespace: operatorNamespace, LabelSelector: label, FieldSelector: field})
+	err = clients.List(ctx, pods, &runtimeclient.ListOptions{Namespace: operatorNamespace, LabelSelector: label, FieldSelector: field})
 	if err != nil {
 		return nil, err
 	}
@@ -2103,11 +2112,15 @@ func getConfigDaemonPod(nodeName string) (*corev1.Pod, error) {
 }
 
 func runCommandOnConfigDaemon(nodeName string, command ...string) (string, string, error) {
-	daemonPod, err := getConfigDaemonPod(nodeName)
+	return runCommandOnConfigDaemonWithContext(context.Background(), nodeName, command...)
+}
+
+func runCommandOnConfigDaemonWithContext(ctx context.Context, nodeName string, command ...string) (string, string, error) {
+	daemonPod, err := getConfigDaemonPodWithContext(ctx, nodeName)
 	if err != nil {
 		return "", "", err
 	}
-	return pod.ExecCommand(clients, daemonPod, command...)
+	return pod.ExecCommandWithContext(ctx, clients, daemonPod, command...)
 }
 
 func defaultFilterPolicy(policy sriovv1.SriovNetworkNodePolicy) bool {
@@ -2115,34 +2128,33 @@ func defaultFilterPolicy(policy sriovv1.SriovNetworkNodePolicy) bool {
 }
 
 func setSriovOperatorSpecFlag(flagName string, flagValue bool) func() {
-	cfg := sriovv1.SriovOperatorConfig{}
-	err := clients.Get(context.TODO(), runtimeclient.ObjectKey{
-		Name:      "default",
-		Namespace: operatorNamespace,
-	}, &cfg)
-
 	ret := func() {}
+	Eventually(func(g Gomega) {
+		cfg := sriovv1.SriovOperatorConfig{}
+		err := clients.Get(context.TODO(), runtimeclient.ObjectKey{
+			Name:      "default",
+			Namespace: operatorNamespace,
+		}, &cfg)
+		g.Expect(err).ToNot(HaveOccurred())
 
-	Expect(err).ToNot(HaveOccurred())
-	if flagName == operatorNetworkInjectorFlag && cfg.Spec.EnableInjector != flagValue {
-		cfg.Spec.EnableInjector = flagValue
-		err = clients.Update(context.TODO(), &cfg)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(cfg.Spec.EnableInjector).To(Equal(flagValue))
+		var flag *bool
+		switch flagName {
+		case operatorNetworkInjectorFlag:
+			flag = &cfg.Spec.EnableInjector
+		case operatorWebhookFlag:
+			flag = &cfg.Spec.EnableOperatorWebhook
+		default:
+			Fail("Unknown operator flag: " + flagName)
+		}
+		if *flag == flagValue {
+			return
+		}
+		*flag = flagValue
+		g.Expect(clients.Update(context.TODO(), &cfg)).To(Succeed())
 		ret = func() {
 			setSriovOperatorSpecFlag(flagName, !flagValue)
 		}
-	}
-
-	if flagName == operatorWebhookFlag && cfg.Spec.EnableOperatorWebhook != flagValue {
-		cfg.Spec.EnableOperatorWebhook = flagValue
-		clients.Update(context.TODO(), &cfg)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(cfg.Spec.EnableOperatorWebhook).To(Equal(flagValue))
-		ret = func() {
-			setSriovOperatorSpecFlag(flagName, !flagValue)
-		}
-	}
+	}, time.Minute, 5*time.Second).Should(Succeed())
 
 	if flagValue {
 		Eventually(func(g Gomega) {
@@ -2329,7 +2341,7 @@ func assertNodeStateHasVFMatching(nodeName string, fields Fields) {
 		nodeState := &sriovv1.SriovNetworkNodeState{}
 		err := clients.Get(context.Background(), runtimeclient.ObjectKey{Namespace: operatorNamespace, Name: nodeName}, nodeState)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(nodeState.Status.SyncStatus).To(Equal("Succeeded"))
+		g.Expect(nodeState.IsReady()).To(BeTrue())
 		return nodeState.Status.Interfaces
 	}, 3*time.Minute, 1*time.Second).
 		Should(
