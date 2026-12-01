@@ -19,19 +19,31 @@ package v1_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/consts"
+	"github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/vars"
 )
 
 var update = flag.Bool("updategolden", false, "update .golden files")
@@ -980,6 +992,7 @@ func TestSriovNetworkPoolConfig_MaxUnavailable(t *testing.T) {
 		tname       string
 		maxUn       intstrutil.IntOrString
 		maxUnNil    bool
+		ovsConfig   *v1.OvsHardwareOffloadConfig
 		numOfNodes  int
 		expectedNum int
 		expectedErr bool
@@ -1035,6 +1048,27 @@ func TestSriovNetworkPoolConfig_MaxUnavailable(t *testing.T) {
 			expectedErr: false,
 		},
 		{
+			tname:       "named offload pool keeps default drain limit",
+			maxUnNil:    true,
+			ovsConfig:   &v1.OvsHardwareOffloadConfig{Name: "infra"},
+			numOfNodes:  10,
+			expectedNum: 1,
+		},
+		{
+			tname:       "unnamed offload config keeps unlimited drain behavior",
+			maxUnNil:    true,
+			ovsConfig:   &v1.OvsHardwareOffloadConfig{},
+			numOfNodes:  10,
+			expectedNum: -1,
+		},
+		{
+			tname:       "explicit MaxUnavailable takes precedence",
+			maxUn:       intstrutil.FromInt32(2),
+			ovsConfig:   &v1.OvsHardwareOffloadConfig{Name: "infra"},
+			numOfNodes:  10,
+			expectedNum: 2,
+		},
+		{
 			tname:       "zero",
 			maxUn:       intstrutil.FromString("30%"),
 			maxUnNil:    false,
@@ -1047,7 +1081,8 @@ func TestSriovNetworkPoolConfig_MaxUnavailable(t *testing.T) {
 		t.Run(tc.tname, func(t *testing.T) {
 			pool := v1.SriovNetworkPoolConfig{
 				Spec: v1.SriovNetworkPoolConfigSpec{
-					MaxUnavailable: &tc.maxUn,
+					MaxUnavailable:           &tc.maxUn,
+					OvsHardwareOffloadConfig: tc.ovsConfig,
 				},
 			}
 
@@ -1066,6 +1101,25 @@ func TestSriovNetworkPoolConfig_MaxUnavailable(t *testing.T) {
 				t.Errorf("unexpected number of MaxUnavailable.")
 			}
 		})
+	}
+}
+
+func vfAdminMacSpec() *v1.Interface {
+	return &v1.Interface{
+		NumVfs: 1,
+		VfGroups: []v1.VfGroup{
+			{VfRange: "0-0", DeviceType: consts.DeviceTypeNetDevice},
+		},
+	}
+}
+
+func vfAdminMacStatus(linkType, driver, mac, adminMac string) *v1.InterfaceExt {
+	return &v1.InterfaceExt{
+		NumVfs:   1,
+		LinkType: linkType,
+		VFs: []v1.VirtualFunction{
+			{VfID: 0, Driver: driver, Mac: mac, AdminMac: adminMac},
+		},
 	}
 }
 
@@ -1150,6 +1204,67 @@ func TestNeedToUpdateSriov(t *testing.T) {
 				},
 			},
 			want: true,
+		},
+		{
+			name: "VF admin MAC is not set (zero) while the VF has a MAC",
+			args: args{
+				ifaceSpec:   vfAdminMacSpec(),
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeETH, "iavf", "4e:fd:3d:08:59:b1", "00:00:00:00:00:00"),
+			},
+			want: true,
+		},
+		{
+			name: "VF admin MAC differs from the VF MAC",
+			args: args{
+				ifaceSpec:   vfAdminMacSpec(),
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeETH, "iavf", "4e:fd:3d:08:59:b1", "4e:fd:3d:08:59:b2"),
+			},
+			want: true,
+		},
+		{
+			name: "VF admin MAC equals the VF MAC",
+			args: args{
+				ifaceSpec:   vfAdminMacSpec(),
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeETH, "iavf", "4e:fd:3d:08:59:b1", "4E:FD:3D:08:59:B1"),
+			},
+			want: false,
+		},
+		{
+			name: "VF admin MAC unknown",
+			args: args{
+				ifaceSpec:   vfAdminMacSpec(),
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeETH, "iavf", "4e:fd:3d:08:59:b1", ""),
+			},
+			want: false,
+		},
+		{
+			name: "VF MAC unknown (VF allocated to a workload)",
+			args: args{
+				ifaceSpec:   vfAdminMacSpec(),
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeETH, "iavf", "", "00:00:00:00:00:00"),
+			},
+			want: false,
+		},
+		{
+			name: "VF admin MAC mismatch is ignored for infiniband",
+			args: args{
+				ifaceSpec:   vfAdminMacSpec(),
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeIB, "iavf", "4e:fd:3d:08:59:b1", "00:00:00:00:00:00"),
+			},
+			want: false,
+		},
+		{
+			name: "VF admin MAC mismatch is ignored for dpdk driver",
+			args: args{
+				ifaceSpec: &v1.Interface{
+					NumVfs: 1,
+					VfGroups: []v1.VfGroup{
+						{VfRange: "0-0", DeviceType: consts.DeviceTypeVfioPci},
+					},
+				},
+				ifaceStatus: vfAdminMacStatus(consts.LinkTypeETH, "vfio-pci", "4e:fd:3d:08:59:b1", "00:00:00:00:00:00"),
+			},
+			want: false,
 		},
 	}
 	for _, tt := range tests {
@@ -1685,3 +1800,255 @@ func TestResolveInterfaceName(t *testing.T) {
 		})
 	}
 }
+
+// TestPoolGetNodeSelector checks selector defaults, matching, validation, and immutability.
+func TestPoolGetNodeSelector(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selector *metav1.LabelSelector
+		matches  bool
+		invalid  bool
+	}{
+		{name: "nil matches all nodes", matches: true},
+		{name: "empty matches all nodes", selector: &metav1.LabelSelector{}, matches: true},
+		{name: "matching labels", selector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "worker"}}, matches: true},
+		{name: "nonmatching labels", selector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "master"}}},
+		{name: "matching expression", selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "role", Operator: metav1.LabelSelectorOpExists}}}, matches: true},
+		{name: "invalid expression", selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "role", Operator: "invalid"}}}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &v1.SriovNetworkPoolConfig{Spec: v1.SriovNetworkPoolConfigSpec{NodeSelector: tc.selector}}
+			original := pool.DeepCopy()
+			selector, err := pool.GetNodeSelector()
+			assert.Equal(t, original, pool, "selector conversion must not mutate the pool")
+			if tc.invalid {
+				assert.Error(t, err)
+				return
+			}
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.matches, selector.Matches(labels.Set{"role": "worker"}))
+				if tc.selector == nil || tc.name == "empty matches all nodes" {
+					assert.True(t, selector.Matches(labels.Set{}))
+				}
+			}
+		})
+	}
+}
+
+var _ = Describe("Source revision helpers", func() {
+	It("sets and clears annotations without removing unrelated values", func() {
+		obj := &metav1.ObjectMeta{}
+		v1.SetAnnotationKey(obj, "revision", "")
+		Expect(obj.Annotations).To(BeNil())
+		v1.SetAnnotationKey(obj, "unrelated", "preserved")
+		v1.SetAnnotationKey(obj, "revision", "first")
+		v1.SetAnnotationKey(obj, "revision", "second")
+		Expect(obj.Annotations).To(Equal(map[string]string{"unrelated": "preserved", "revision": "second"}))
+		v1.SetAnnotationKey(obj, "revision", "")
+		Expect(obj.Annotations).To(Equal(map[string]string{"unrelated": "preserved"}))
+	})
+
+	It("replaces policy revisions and rejects stale or malformed stamps", func() {
+		policy := &v1.SriovNetworkNodePolicy{ObjectMeta: metav1.ObjectMeta{Name: "policy", UID: "policy-uid", Generation: 2}}
+		state := &v1.SriovNetworkNodeState{ObjectMeta: metav1.ObjectMeta{Generation: 3}}
+		Expect(state.SetPolicyRevisions(map[string]v1.SourceRevision{
+			policy.Name: {UID: policy.UID, Generation: policy.Generation},
+		})).To(Succeed())
+		Expect(policy.RevisionMatchesInNodeState(state)).To(BeTrue())
+		Expect(state.Generation).To(Equal(int64(3)))
+		changed := policy.DeepCopy()
+		changed.Generation++
+		Expect(changed.RevisionMatchesInNodeState(state)).To(BeFalse())
+		changed = policy.DeepCopy()
+		changed.UID = "replacement-uid"
+		Expect(changed.RevisionMatchesInNodeState(state)).To(BeFalse())
+		changed = policy.DeepCopy()
+		changed.Name = "other"
+		Expect(changed.RevisionMatchesInNodeState(state)).To(BeFalse())
+		Expect(state.SetPolicyRevisions(map[string]v1.SourceRevision{})).To(Succeed())
+		Expect(policy.RevisionMatchesInNodeState(state)).To(BeFalse())
+		state.Annotations[consts.NodeStatePolicyRevisionsAnnotation] = "invalid JSON"
+		Expect(policy.RevisionMatchesInNodeState(state)).To(BeFalse())
+		state.Annotations = nil
+		Expect(policy.RevisionMatchesInNodeState(state)).To(BeFalse())
+	})
+
+	It("stamps pool identity on any metadata object and clears it with a nil pool", func() {
+		pool := &v1.SriovNetworkPoolConfig{ObjectMeta: metav1.ObjectMeta{Name: "pool", UID: "pool-uid", Generation: 2}}
+		obj := &metav1.ObjectMeta{Annotations: map[string]string{"unrelated": "preserved"}}
+		Expect(pool.RevisionMatchesInObject(obj)).To(BeFalse())
+		Expect(pool.SetRevisionOnObject(obj)).To(Succeed())
+		Expect(pool.RevisionMatchesInObject(obj)).To(BeTrue())
+		changed := pool.DeepCopy()
+		changed.Generation++
+		Expect(changed.RevisionMatchesInObject(obj)).To(BeFalse())
+		changed = pool.DeepCopy()
+		changed.UID = "replacement-uid"
+		Expect(changed.RevisionMatchesInObject(obj)).To(BeFalse())
+		changed = pool.DeepCopy()
+		changed.Name = "other"
+		Expect(changed.RevisionMatchesInObject(obj)).To(BeFalse())
+		obj.Annotations[consts.PoolRevisionAnnotation] = "invalid JSON"
+		Expect(pool.RevisionMatchesInObject(obj)).To(BeFalse())
+		var noPool *v1.SriovNetworkPoolConfig
+		Expect(noPool.SetRevisionOnObject(obj)).To(Succeed())
+		Expect(obj.Annotations).To(Equal(map[string]string{"unrelated": "preserved"}))
+	})
+
+	DescribeTable("matches policy selectors against discovered interfaces",
+		func(selector v1.SriovNetworkNicSelector, expected bool) {
+			policy := &v1.SriovNetworkNodePolicy{Spec: v1.SriovNetworkNodePolicySpec{NicSelector: selector}}
+			state := &v1.SriovNetworkNodeState{Status: v1.SriovNetworkNodeStateStatus{
+				Interfaces: v1.InterfaceExts{{Name: "ens1", AltNames: []string{"pf0"}, PciAddress: "0000:01:00.0"}},
+			}}
+			Expect(policy.MatchesInterfaceInNodeState(state)).To(Equal(expected))
+			state.Status.Interfaces = nil
+			Expect(policy.MatchesInterfaceInNodeState(state)).To(BeFalse())
+		},
+		Entry("empty selector", v1.SriovNetworkNicSelector{}, false),
+		Entry("matching interface", v1.SriovNetworkNicSelector{PfNames: []string{"ens1"}}, true),
+		Entry("matching alternate name", v1.SriovNetworkNicSelector{PfNames: []string{"pf0"}}, true),
+		Entry("matching PCI address", v1.SriovNetworkNicSelector{RootDevices: []string{"0000:01:00.0"}}, true),
+		Entry("nonmatching interface", v1.SriovNetworkNicSelector{PfNames: []string{"ens2"}}, false),
+	)
+})
+
+// TestPoolConfigOvsSerialization checks that omitted and explicit OVS settings stay distinct.
+func TestPoolConfigOvsSerialization(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ovs     *v1.OvsHardwareOffloadConfig
+		present bool
+	}{
+		{name: "drain only"},
+		{name: "explicit empty", ovs: &v1.OvsHardwareOffloadConfig{}, present: true},
+		{name: "configured", ovs: &v1.OvsHardwareOffloadConfig{OvsConfig: map[string]string{"hw-offload": "true"}}, present: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &v1.SriovNetworkPoolConfig{Spec: v1.SriovNetworkPoolConfigSpec{
+				NodeSelector:             &metav1.LabelSelector{MatchLabels: map[string]string{"role": "worker"}},
+				MaxUnavailable:           &intstrutil.IntOrString{IntVal: 1},
+				OvsHardwareOffloadConfig: tc.ovs,
+			}}
+			encoded, err := json.Marshal(pool)
+			if !assert.NoError(t, err) {
+				return
+			}
+			var decoded map[string]interface{}
+			if !assert.NoError(t, json.Unmarshal(encoded, &decoded)) {
+				return
+			}
+			_, present := decoded["spec"].(map[string]interface{})["ovsHardwareOffloadConfig"]
+			assert.Equal(t, tc.present, present)
+			var roundTrip v1.SriovNetworkPoolConfig
+			if assert.NoError(t, json.Unmarshal(encoded, &roundTrip)) {
+				assert.Equal(t, tc.ovs, roundTrip.Spec.OvsHardwareOffloadConfig)
+			}
+		})
+	}
+}
+
+// TestPoolHasHostConfigurations checks whether pool settings require host configuration.
+func TestPoolHasHostConfigurations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		spec     v1.SriovNetworkPoolConfigSpec
+		expected bool
+	}{
+		{name: "drain only"},
+		{name: "RDMA", spec: v1.SriovNetworkPoolConfigSpec{RdmaMode: "shared"}, expected: true},
+		{name: "empty OVS", spec: v1.SriovNetworkPoolConfigSpec{OvsHardwareOffloadConfig: &v1.OvsHardwareOffloadConfig{}}},
+		{name: "empty OVS options", spec: v1.SriovNetworkPoolConfigSpec{OvsHardwareOffloadConfig: &v1.OvsHardwareOffloadConfig{OvsConfig: map[string]string{}}}},
+		{name: "named pool without host settings", spec: v1.SriovNetworkPoolConfigSpec{OvsHardwareOffloadConfig: &v1.OvsHardwareOffloadConfig{Name: "pool"}}},
+		{name: "OVS enabled", spec: v1.SriovNetworkPoolConfigSpec{OvsHardwareOffloadConfig: &v1.OvsHardwareOffloadConfig{OvsConfig: map[string]string{"hw-offload": "true"}}}, expected: true},
+		{name: "OVS disabled", spec: v1.SriovNetworkPoolConfigSpec{OvsHardwareOffloadConfig: &v1.OvsHardwareOffloadConfig{OvsConfig: map[string]string{"hw-offload": "false"}}}, expected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &v1.SriovNetworkPoolConfig{Spec: tc.spec}
+			assert.Equal(t, tc.expected, pool.HasHostConfigurations())
+		})
+	}
+}
+
+var _ = Describe("GetOperatorConfig", func() {
+	var scheme *runtime.Scheme
+
+	BeforeEach(func() {
+		scheme = runtime.NewScheme()
+		Expect(v1.AddToScheme(scheme)).To(Succeed())
+		savedNamespace := vars.Namespace
+		DeferCleanup(func() { vars.Namespace = savedNamespace })
+		vars.Namespace = "test-operator"
+	})
+
+	It("returns the default config in the operator namespace with found true", func() {
+		config := &v1.SriovOperatorConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: consts.DefaultConfigName, Namespace: vars.Namespace},
+			Spec:       v1.SriovOperatorConfigSpec{LogLevel: 2},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config).Build()
+		actual, found, err := v1.GetOperatorConfig(context.Background(), cl)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(actual).NotTo(BeNil())
+		Expect(client.ObjectKeyFromObject(actual)).To(Equal(client.ObjectKeyFromObject(config)))
+		Expect(actual.Spec).To(Equal(config.Spec))
+	})
+
+	It("reports absence without returning a config or an error", func() {
+		otherConfig := &v1.SriovOperatorConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: consts.DefaultConfigName, Namespace: "other-operator"},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(otherConfig).Build()
+		config, found, err := v1.GetOperatorConfig(context.Background(), cl)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeFalse())
+		Expect(config).To(BeNil())
+	})
+
+	DescribeTable("distinguishes missing objects from read failures", func(readErr error, wantError bool) {
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return readErr
+			},
+		}).Build()
+		config, found, err := v1.GetOperatorConfig(context.Background(), cl)
+		Expect(config).To(BeNil())
+		Expect(found).To(BeFalse())
+		if wantError {
+			Expect(err).To(MatchError(readErr))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
+	},
+		Entry("wrapped NotFound", fmt.Errorf("read failed: %w", apierrors.NewNotFound(v1.Resource("sriovoperatorconfigs"), consts.DefaultConfigName)), false),
+		Entry("API unavailable", apierrors.NewServiceUnavailable("API unavailable"), true),
+		Entry("access forbidden", apierrors.NewForbidden(v1.Resource("sriovoperatorconfigs"), consts.DefaultConfigName, fmt.Errorf("access denied")), true),
+		Entry("request canceled", context.Canceled, true),
+		Entry("request timed out", context.DeadlineExceeded, true),
+	)
+
+	DescribeTable("honors the parent context", func(expired bool) {
+		ctx, cancel := context.WithCancel(context.Background())
+		if expired {
+			cancel()
+			ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}
+		defer cancel()
+		kClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(requestCtx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+				cancel()
+				return requestCtx.Err()
+			},
+		}).Build()
+		_, _, err := v1.GetOperatorConfig(ctx, kClient)
+		if expired {
+			Expect(err).To(MatchError(context.DeadlineExceeded))
+		} else {
+			Expect(err).To(MatchError(context.Canceled))
+		}
+	},
+		Entry("cancellation during the request", false),
+		Entry("an earlier deadline", true),
+	)
+})

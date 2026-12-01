@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"sort"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrl_builder "sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -56,13 +58,23 @@ const nodePolicySyncEventName = "node-policy-sync-event"
 // SriovNetworkNodePolicyReconciler reconciles a SriovNetworkNodePolicy object
 type SriovNetworkNodePolicyReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
-	FeatureGate featuregate.FeatureGate
+	Scheme            *runtime.Scheme
+	UncachedAPIReader client.Reader
+}
+
+// apiReader returns the direct API reader when configured, or the controller client otherwise.
+func (r *SriovNetworkNodePolicyReconciler) apiReader() client.Reader {
+	if r.UncachedAPIReader != nil {
+		return r.UncachedAPIReader
+	}
+	return r.Client
 }
 
 //+kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworknodepolicies,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworknodepolicies/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworknodepolicies/finalizers,verbs=update
+//+kubebuilder:rbac:groups=resource.k8s.io,resources=deviceclasses,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=sriovnetwork.k8snetworkplumbingwg.io,resources=sriovresourcepolicies;deviceattributes,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -83,18 +95,34 @@ func (r *SriovNetworkNodePolicyReconciler) Reconcile(ctx context.Context, req ct
 	reqLogger.Info("Reconciling")
 
 	// Fetch the default SriovOperatorConfig
-	defaultOpConf := &sriovnetworkv1.SriovOperatorConfig{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: vars.Namespace, Name: constants.DefaultConfigName}, defaultOpConf); err != nil {
-		if errors.IsNotFound(err) {
-			reqLogger.Info("default SriovOperatorConfig object not found, cannot reconcile SriovNetworkNodePolicies. Requeue.")
-			return reconcile.Result{RequeueAfter: constants.DrainControllerRequeueTime}, nil
-		}
+	defaultOpConf, found, err := sriovnetworkv1.GetOperatorConfig(ctx, r.Client)
+	if err != nil {
 		return reconcile.Result{}, err
 	}
+	if !found {
+		reqLogger.Info("default SriovOperatorConfig object not found, cannot reconcile SriovNetworkNodePolicies. Requeue.")
+		// An in-flight reconciliation may have recreated classes during finalization.
+		if err := cleanupExtendedResourceDeviceClasses(ctx, r.Client); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{RequeueAfter: constants.DrainControllerRequeueTime}, nil
+	}
+
+	if !defaultOpConf.DeletionTimestamp.IsZero() {
+		// Stop generating resources while the config finalizer is cleaning them up.
+		if err := cleanupExtendedResourceDeviceClasses(ctx, r.Client); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{RequeueAfter: constants.DrainControllerRequeueTime}, nil
+	}
+
+	// Use the config snapshot for this reconcile without overwriting the shared
+	// feature gate, which the config controller may already have updated.
+	draEnabled := defaultOpConf.Spec.FeatureGates[constants.DynamicResourceAllocationFeatureGate]
 
 	// Fetch the SriovNetworkNodePolicyList
 	policyList := &sriovnetworkv1.SriovNetworkNodePolicyList{}
-	err := r.List(ctx, policyList, &client.ListOptions{})
+	err = r.List(ctx, policyList, client.InNamespace(vars.Namespace))
 	if err != nil {
 		if errors.IsNotFound(err) {
 			// Request object not found, could have been deleted after reconcile request.
@@ -105,6 +133,7 @@ func (r *SriovNetworkNodePolicyReconciler) Reconcile(ctx context.Context, req ct
 		// Error reading the object - requeue the request.
 		return reconcile.Result{}, err
 	}
+
 	// Fetch the Nodes
 	nodeList := &corev1.NodeList{}
 	lo := &client.MatchingLabels{
@@ -122,18 +151,51 @@ func (r *SriovNetworkNodePolicyReconciler) Reconcile(ctx context.Context, req ct
 		return reconcile.Result{}, err
 	}
 
+	// Reject invalid policies before changing NodeState or publishing DRA resources,
+	// but still prune owned policies for nodes outside the managed selector.
+	if draEnabled {
+		if _, err := sriovnetworkv1.PolicyResourceDrivers(policyList.Items); err != nil {
+			return reconcile.Result{}, r.syncSriovResourcePolicies(ctx, defaultOpConf, policyList, nodeList, false)
+		}
+	}
+
 	// Sort the policies with priority, higher priority ones is applied later
 	// We need to use the sort so we always get the policies in the same order
 	// That is needed so when we create the node Affinity for the sriov-device plugin
 	// it will remain in the same order and not trigger a pod recreation
 	sort.Sort(sriovnetworkv1.ByPriority(policyList.Items))
 	// Sync SriovNetworkNodeState objects
+	// Use the same config snapshot for every node so concurrent config updates
+	// cannot change bridge rendering midway through the node list.
 	if err = r.syncAllSriovNetworkNodeStates(ctx, defaultOpConf, policyList, nodeList); err != nil {
 		return reconcile.Result{}, err
 	}
-	// Sync Sriov device plugin ConfigMap object
-	if err = r.syncDevicePluginConfigMap(ctx, defaultOpConf, policyList, nodeList); err != nil {
-		return reconcile.Result{}, err
+
+	// Sync either device plugin ConfigMap or DRA resources (DeviceAttributes + SriovResourcePolicy) based on feature gate
+	if draEnabled {
+		reqLogger.Info("DRA feature gate enabled, syncing DeviceAttributes and SriovResourcePolicy CRs")
+		attributesErr := r.syncDeviceAttributes(ctx, defaultOpConf, policyList)
+		policyErr := r.syncSriovResourcePolicies(ctx, defaultOpConf, policyList, nodeList, attributesErr == nil)
+		if attributesErr != nil {
+			return reconcile.Result{}, stderrors.Join(attributesErr, policyErr)
+		}
+		if policyErr != nil {
+			return reconcile.Result{}, policyErr
+		}
+		if err = r.syncExtendedResourceDeviceClasses(ctx, defaultOpConf, policyList); err != nil {
+			return reconcile.Result{}, err
+		}
+	} else {
+		if err = cleanupExtendedResourceDeviceClasses(ctx, r.Client); err != nil {
+			return reconcile.Result{}, err
+		}
+		if err = r.cleanupSriovResourcePoliciesAndDeviceAttributes(ctx, defaultOpConf); err != nil {
+			return reconcile.Result{}, err
+		}
+		// Sync Sriov device plugin ConfigMap object
+		if err = r.syncDevicePluginConfigMap(ctx, defaultOpConf, policyList, nodeList); err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 
 	// All was successful. Request that this be re-triggered after ResyncPeriod,
@@ -157,6 +219,10 @@ func (r *SriovNetworkNodePolicyReconciler) SetupWithManager(mgr ctrl.Manager) er
 			qHandler(w)
 		},
 		UpdateFunc: func(c context.Context, e event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if e.ObjectOld.GetGeneration() == e.ObjectNew.GetGeneration() &&
+				equality.Semantic.DeepEqual(e.ObjectOld.GetDeletionTimestamp(), e.ObjectNew.GetDeletionTimestamp()) {
+				return
+			}
 			log.Log.WithName("SriovNetworkNodePolicy").
 				Info("Enqueuing sync for update event", "resource", e.ObjectNew.GetName(), "type", e.ObjectNew.GetObjectKind().GroupVersionKind().String())
 			qHandler(w)
@@ -170,6 +236,18 @@ func (r *SriovNetworkNodePolicyReconciler) SetupWithManager(mgr ctrl.Manager) er
 			log.Log.WithName("SriovNetworkNodePolicy").
 				Info("Enqueuing sync for generic event", "resource", e.Object.GetName(), "type", e.Object.GetObjectKind().GroupVersionKind().String())
 			qHandler(w)
+		},
+	}
+
+	nodeStateDiscoveryHandler := handler.Funcs{
+		UpdateFunc: func(c context.Context, e event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldState := e.ObjectOld.(*sriovnetworkv1.SriovNetworkNodeState)
+			newState := e.ObjectNew.(*sriovnetworkv1.SriovNetworkNodeState)
+			// Include revision-only updates: the informer may still have the old
+			// policy stamp when publication is first attempted after rendering.
+			if oldState.AffectsAggregate(newState) {
+				qHandler(w)
+			}
 		},
 	}
 
@@ -206,6 +284,9 @@ func (r *SriovNetworkNodePolicyReconciler) SetupWithManager(mgr ctrl.Manager) er
 		Watches(&corev1.Node{}, nodeEvenHandler).
 		Watches(&sriovnetworkv1.SriovNetworkNodePolicy{}, delayedEventHandler).
 		Watches(&sriovnetworkv1.SriovNetworkPoolConfig{}, delayedEventHandler).
+		Watches(&sriovnetworkv1.SriovNetworkNodeState{}, nodeStateDiscoveryHandler).
+		Watches(&sriovnetworkv1.SriovOperatorConfig{}, delayedEventHandler,
+			ctrl_builder.WithPredicates(defaultConfigPredicate())).
 		WatchesRawSource(source.Channel(eventChan, &handler.EnqueueRequestForObject{})).
 		Complete(r)
 }
@@ -281,7 +362,13 @@ func (r *SriovNetworkNodePolicyReconciler) syncDevicePluginConfigMap(ctx context
 			return fmt.Errorf("failed to get ConfigMap: %v", err)
 		}
 	} else {
+		// optimization to avoid unnecessary updates
+		if equality.Semantic.DeepEqual(found.Data, cm.Data) &&
+			equality.Semantic.DeepEqual(found.OwnerReferences, cm.OwnerReferences) {
+			return nil
+		}
 		logger.V(1).Info("ConfigMap already exists, updating")
+		cm.ResourceVersion = found.ResourceVersion
 		err = r.Update(ctx, cm)
 		if err != nil {
 			return fmt.Errorf("couldn't update ConfigMap: %v", err)
@@ -305,15 +392,19 @@ func (r *SriovNetworkNodePolicyReconciler) syncAllSriovNetworkNodeStates(ctx con
 		netPoolConfig, _, err := findNodePoolConfig(ctx, &node, r.Client)
 		if err != nil {
 			logger.Error(err, "failed to get SriovNetworkPoolConfig for the current node")
+			return fmt.Errorf("failed to get SriovNetworkPoolConfig for node %s: %w", node.Name, err)
 		}
 		if netPoolConfig != nil {
 			ns.Spec.System.RdmaMode = netPoolConfig.Spec.RdmaMode
-			if netPoolConfig.Spec.OvsHardwareOffloadConfig.OvsConfig != nil {
+			if netPoolConfig.Spec.OvsHardwareOffloadConfig != nil && netPoolConfig.Spec.OvsHardwareOffloadConfig.OvsConfig != nil {
 				ns.Spec.System.OvsConfig = make(map[string]string, len(netPoolConfig.Spec.OvsHardwareOffloadConfig.OvsConfig))
 				for k, v := range netPoolConfig.Spec.OvsHardwareOffloadConfig.OvsConfig {
 					ns.Spec.System.OvsConfig[k] = v
 				}
 			}
+		}
+		if err := netPoolConfig.SetRevisionOnObject(ns); err != nil {
+			return err
 		}
 		j, _ := json.Marshal(ns)
 		logger.V(2).Info("SriovNetworkNodeState CR", "content", j)
@@ -449,42 +540,21 @@ func (r *SriovNetworkNodePolicyReconciler) syncSriovNetworkNodeState(ctx context
 		newVersion := found.DeepCopy()
 		newVersion.Spec = ns.Spec
 		newVersion.OwnerReferences = ns.OwnerReferences
+		sriovnetworkv1.SetAnnotationKey(newVersion, constants.PoolRevisionAnnotation, ns.Annotations[constants.PoolRevisionAnnotation])
 
-		// Previous Policy Priority(ppp) records the priority of previous evaluated policy in node policy list.
-		// Since node policy list is already sorted with priority number, comparing current priority with ppp shall
-		// be sufficient.
-		// ppp is set to 100 as initial value to avoid matching with the first policy in policy list, although
-		// it should not matter since the flag used in p.Apply() will only be applied when VF partition is detected.
-		ppp := 100
-		for _, p := range npl.Items {
-			// Note(adrianc): default policy is deprecated and ignored.
-			if p.Name == constants.DefaultPolicyName {
-				continue
-			}
-			if p.Selected(node) {
-				logger.Info("apply", "policy", p.Name, "node", node.Name)
-				// Merging only for policies with the same priority (ppp == p.Spec.Priority)
-				// This boolean flag controls merging of PF configuration (e.g. mtu, numvfs etc)
-				// when VF partition is configured.
-				err = p.Apply(newVersion, ppp == p.Spec.Priority)
-				if err != nil {
-					return err
-				}
-				if r.FeatureGate.IsEnabled(constants.ManageSoftwareBridgesFeatureGate) {
-					err = p.ApplyBridgeConfig(newVersion)
-					if err != nil {
-						return err
-					}
-				}
-				// record the evaluated policy priority for next loop
-				ppp = p.Spec.Priority
-			}
+		manageSoftwareBridges, configured := dc.Spec.FeatureGates[constants.ManageSoftwareBridgesFeatureGate]
+		if !configured {
+			manageSoftwareBridges = featuregate.DefaultFeatureStates[constants.ManageSoftwareBridgesFeatureGate]
+		}
+		if err := renderNodePolicies(newVersion, npl, node, manageSoftwareBridges); err != nil {
+			return err
 		}
 
 		// Note(adrianc): we check same ownerReferences since SriovNetworkNodeState
 		// was owned by a default SriovNetworkNodePolicy. if we encounter a descripancy
 		// we need to update.
-		if !keepUntilAnnotationUpdated && equality.Semantic.DeepEqual(newVersion.OwnerReferences, found.OwnerReferences) &&
+		if !keepUntilAnnotationUpdated && equality.Semantic.DeepEqual(newVersion.Annotations, found.Annotations) &&
+			equality.Semantic.DeepEqual(newVersion.OwnerReferences, found.OwnerReferences) &&
 			equality.Semantic.DeepEqual(newVersion.Spec, found.Spec) {
 			logger.V(1).Info("SriovNetworkNodeState did not change, not updating")
 			return nil
@@ -497,10 +567,36 @@ func (r *SriovNetworkNodePolicyReconciler) syncSriovNetworkNodeState(ctx context
 	return nil
 }
 
+// renderNodePolicies builds the NodeState spec from selected policies.
+func renderNodePolicies(state *sriovnetworkv1.SriovNetworkNodeState, policies *sriovnetworkv1.SriovNetworkNodePolicyList, node *corev1.Node, manageSoftwareBridges bool) error {
+	previousPriority := 100
+	revisions := map[string]sriovnetworkv1.SourceRevision{}
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		if policy.Name == constants.DefaultPolicyName || !policy.Selected(node) {
+			continue
+		}
+		if err := policy.Apply(state, previousPriority == policy.Spec.Priority); err != nil {
+			return err
+		}
+		if manageSoftwareBridges {
+			if err := policy.ApplyBridgeConfig(state); err != nil {
+				return err
+			}
+		}
+		if policy.MatchesInterfaceInNodeState(state) {
+			revisions[policy.Name] = sriovnetworkv1.SourceRevision{UID: policy.UID, Generation: policy.Generation}
+		}
+		previousPriority = policy.Spec.Priority
+	}
+	return state.SetPolicyRevisions(revisions)
+}
+
 func (r *SriovNetworkNodePolicyReconciler) renderDevicePluginConfigData(ctx context.Context, pl *sriovnetworkv1.SriovNetworkNodePolicyList, node *corev1.Node) (dptypes.ResourceConfList, error) {
 	logger := log.Log.WithName("renderDevicePluginConfigData")
 	logger.V(1).Info("Start to render device plugin config data", "node", node.Name)
 	rcl := dptypes.ResourceConfList{}
+	var nodeState *sriovnetworkv1.SriovNetworkNodeState
 	for _, p := range pl.Items {
 		// Note(adrianc): default policy is deprecated and ignored.
 		if p.Name == constants.DefaultPolicyName {
@@ -512,10 +608,13 @@ func (r *SriovNetworkNodePolicyReconciler) renderDevicePluginConfigData(ctx cont
 			continue
 		}
 
-		nodeState := &sriovnetworkv1.SriovNetworkNodeState{}
-		err := r.Get(ctx, types.NamespacedName{Namespace: vars.Namespace, Name: node.Name}, nodeState)
-		if err != nil {
-			return rcl, err
+		// check if we have a nodeState for the node and if not, get it
+		// this is done here to avoid the overhead of getting the nodeState for each policy
+		if nodeState == nil {
+			nodeState = &sriovnetworkv1.SriovNetworkNodeState{}
+			if err := r.Get(ctx, types.NamespacedName{Namespace: vars.Namespace, Name: node.Name}, nodeState); err != nil {
+				return rcl, err
+			}
 		}
 
 		found, i := resourceNameInList(p.Spec.ResourceName, &rcl)
