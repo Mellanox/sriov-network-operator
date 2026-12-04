@@ -154,6 +154,50 @@ spec:
             - name: host
               mountPath: /host
       {{- end }}
+        # Do not configure the NICs before the NIC configuration daemon has finished in this boot.
+        # The nic-configuration.wait label survives a reboot, so on its own it lets this daemon run
+        # first after every reboot. The NIC configuration daemon keeps a state
+        # file, /var/lib/nvidia-nic-configuration/state on the host: "CONFIGURING <boot id>" from
+        # its start, "CONFIGURED <boot id>" once it releases the label. Go ahead only on
+        # "CONFIGURED <current boot id>". No file: that daemon has never run on this node (e.g.
+        # control-plane nodes it does not tolerate, while this DaemonSet tolerates everything), so
+        # don't wait.
+        - name: wait-nic-configuration
+          image: {{.Image}}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -u
+              trap 'echo "terminated while waiting"; exit 1' TERM INT
+              f=/host/var/lib/nvidia-nic-configuration/state
+              if [ ! -e "$f" ]; then
+                echo "$f not present: the NIC configuration daemon has never run on this node; not waiting"; exit 0
+              fi
+              want="CONFIGURED $(cat /proc/sys/kernel/random/boot_id)"
+              start="$(date +%s)"; last=-60
+              echo "waiting for '$want' in $f"
+              while :; do
+                state="$(head -n1 "$f" 2>/dev/null)"
+                if [ "$state" = "$want" ]; then
+                  echo "NIC configuration finished in this boot: $state"; exit 0
+                fi
+                el=$(( $(date +%s) - start ))
+                if [ $(( el - last )) -ge 60 ]; then
+                  last=$el; echo "still waiting after ${el}s; state '$state'"
+                fi
+                sleep 5 & wait $!
+              done
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 10Mi
+          volumeMounts:
+            - name: host
+              mountPath: /host
+              readOnly: true
       containers:
       - name: sriov-network-config-daemon
         image: {{.Image}}
