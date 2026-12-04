@@ -1239,6 +1239,24 @@ var _ = Describe("SriovOperatorConfig controller", Ordered, func() {
 					corev1.EnvVar{Name: "TEST_ENV_VAR", Value: "test_value"}))
 			}, util.APITimeout*10, util.RetryInterval).Should(Succeed())
 		})
+		It("should render the wait-nic-configuration init container in sriov-network-config-daemon", func() {
+			Eventually(func(g Gomega) {
+				daemonSet := &appsv1.DaemonSet{}
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: "sriov-network-config-daemon", Namespace: testNamespace}, daemonSet)
+				g.Expect(err).NotTo(HaveOccurred())
+				initContainers := daemonSet.Spec.Template.Spec.InitContainers
+				g.Expect(initContainers).NotTo(BeEmpty())
+				// It must be the last init container, so that nothing else runs after it is released.
+				wait := initContainers[len(initContainers)-1]
+				g.Expect(wait.Name).To(Equal("wait-nic-configuration"))
+				g.Expect(wait.Image).To(Equal(daemonSet.Spec.Template.Spec.Containers[0].Image))
+				g.Expect(strings.Join(wait.Command, " ")).To(And(
+					ContainSubstring("/host/var/lib/nvidia-nic-configuration/state"),
+					ContainSubstring("CONFIGURED $(cat /proc/sys/kernel/random/boot_id)")))
+				g.Expect(wait.VolumeMounts).To(ContainElement(
+					corev1.VolumeMount{Name: "host", MountPath: "/host", ReadOnly: true}))
+			}, util.APITimeout*10, util.RetryInterval).Should(Succeed())
+		})
 		It("should render the resourceInjectorMatchCondition in the mutation if feature flag is enabled and block only pods with the networks annotation", func() {
 			By("set the feature flag")
 			config := &sriovnetworkv1.SriovOperatorConfig{}
