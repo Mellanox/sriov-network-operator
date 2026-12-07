@@ -30,6 +30,36 @@ FROM $UBUNTU_STIG_BASE_IMAGE
 # xref pkg/vendors/mellanox/mellanox.go#L150
 RUN apt update && apt -y install hwdata pciutils curl mstflint kmod
 
+# Space-separated list of Ubuntu packages to upgrade for CVE fixes (set from CI,
+# see CVE_UPDATES_UBUNTU in .gitlab-ci.yml). Upgrade only the listed packages, and
+# only when they are installed and a newer version is actually available
+# (--only-upgrade never installs anything new). Packages that are not installed or
+# already current are skipped; a failing availability check (e.g. unmet
+# dependencies) fails the build rather than being treated as "no update".
+ARG CVE_UPDATES_UBUNTU
+RUN if [ -n "${CVE_UPDATES_UBUNTU}" ]; then \
+        set -e; \
+        apt-get update; \
+        updates=""; \
+        for pkg in ${CVE_UPDATES_UBUNTU}; do \
+            if ! dpkg -s "${pkg}" 2>/dev/null | grep -q '^Status: install ok installed'; then \
+                echo "CVE update skipped: ${pkg} is not installed"; \
+                continue; \
+            fi; \
+            sim=$(apt-get -s install --only-upgrade "${pkg}"); \
+            if printf '%s\n' "${sim}" | grep -q '^Inst '; then \
+                updates="${updates} ${pkg}"; \
+            else \
+                echo "CVE update skipped: no update available for ${pkg}"; \
+            fi; \
+        done; \
+        if [ -n "${updates}" ]; then \
+            echo "CVE updates applied to:${updates}"; \
+            apt-get install -y --only-upgrade ${updates}; \
+        fi; \
+        apt-get clean; \
+    fi
+
 ARG TARGETARCH
 ENV MFT_VERSION=4.33.0-169
 RUN case ${TARGETARCH} in \

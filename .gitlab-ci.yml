@@ -38,6 +38,8 @@ variables:  # additional variables are defined at the gitlab group scope
   DOCKER_REGISTRY: nvcr.io/nvstaging/mellanox
   DOCKER_IMAGE_NAME: sriov-network-operator-config-daemon-stig-fips
   GOV_READY_POLICY_FILE_PATH: pulse-scan-policies/prodsec_approved_govready_release_policy.json
+  # Ubuntu packages upgraded in the image to pick up CVE fixes (only if installed and an update exists)
+  CVE_UPDATES_UBUNTU: "apt libapt-pkg6.0t64 libbrotli1 libpcre2-8-0"
 
 build-image:
   stage: build
@@ -122,6 +124,7 @@ build-image:
       docker build \
         --build-arg GOPROXY=$GOPROXY \
         --build-arg UBUNTU_STIG_BASE_IMAGE=$UBUNTU_STIG_BASE_IMAGE \
+        --build-arg CVE_UPDATES_UBUNTU="$CVE_UPDATES_UBUNTU" \
         --secret    id=stig_script,src=/tmp/stig-scripts/stig-fixer.sh \
         --file      $DOCKERFILE \
         --tag       $DOCKER_REGISTRY/$DOCKER_IMAGE_NAME:$DOCKER_TAG \
