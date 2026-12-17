@@ -1051,6 +1051,20 @@ func (mr *MockHostHelpersInterfaceMockRecorder) RebindVfToDefaultDriver(pciAddr 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RebindVfToDefaultDriver", reflect.TypeOf((*MockHostHelpersInterface)(nil).RebindVfToDefaultDriver), pciAddr)
 }
 
+// ReloadServiceDaemon mocks base method.
+func (m *MockHostHelpersInterface) ReloadServiceDaemon() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReloadServiceDaemon")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReloadServiceDaemon indicates an expected call of ReloadServiceDaemon.
+func (mr *MockHostHelpersInterfaceMockRecorder) ReloadServiceDaemon() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReloadServiceDaemon", reflect.TypeOf((*MockHostHelpersInterface)(nil).ReloadServiceDaemon))
+}
+
 // RemoveDisableNMUdevRule mocks base method.
 func (m *MockHostHelpersInterface) RemoveDisableNMUdevRule(pfPciAddress string) error {
 	m.ctrl.T.Helper()
@@ -1091,6 +1105,20 @@ func (m *MockHostHelpersInterface) RemovePfAppliedStatus(pciAddress string) erro
 func (mr *MockHostHelpersInterfaceMockRecorder) RemovePfAppliedStatus(pciAddress any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemovePfAppliedStatus", reflect.TypeOf((*MockHostHelpersInterface)(nil).RemovePfAppliedStatus), pciAddress)
+}
+
+// RemoveServiceDropin mocks base method.
+func (m *MockHostHelpersInterface) RemoveServiceDropin(service *types.Service) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveServiceDropin", service)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveServiceDropin indicates an expected call of RemoveServiceDropin.
+func (mr *MockHostHelpersInterfaceMockRecorder) RemoveServiceDropin(service any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveServiceDropin", reflect.TypeOf((*MockHostHelpersInterface)(nil).RemoveServiceDropin), service)
 }
 
 // RemoveSriovResult mocks base method.
