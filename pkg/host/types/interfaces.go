@@ -135,6 +135,11 @@ type ServiceInterface interface {
 	// systemd service. Unlike UpdateSystemService, it overwrites the file on every
 	// call so that stale directives from a previous configuration are never left behind.
 	WriteServiceDropin(service *Service) error
+	// ReloadServiceDaemon reloads the systemd daemon on the host to pick up changes in unit files
+	ReloadServiceDaemon() error
+	// RemoveServiceDropin removes an operator-owned drop-in file for a systemd service.
+	// It is not an error if the drop-in doesn't exist.
+	RemoveServiceDropin(service *Service) error
 }
 
 type SriovInterface interface {

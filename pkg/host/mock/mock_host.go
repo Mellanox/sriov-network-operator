@@ -900,6 +900,20 @@ func (mr *MockHostManagerInterfaceMockRecorder) RebindVfToDefaultDriver(pciAddr 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RebindVfToDefaultDriver", reflect.TypeOf((*MockHostManagerInterface)(nil).RebindVfToDefaultDriver), pciAddr)
 }
 
+// ReloadServiceDaemon mocks base method.
+func (m *MockHostManagerInterface) ReloadServiceDaemon() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReloadServiceDaemon")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReloadServiceDaemon indicates an expected call of ReloadServiceDaemon.
+func (mr *MockHostManagerInterfaceMockRecorder) ReloadServiceDaemon() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReloadServiceDaemon", reflect.TypeOf((*MockHostManagerInterface)(nil).ReloadServiceDaemon))
+}
+
 // RemoveDisableNMUdevRule mocks base method.
 func (m *MockHostManagerInterface) RemoveDisableNMUdevRule(pfPciAddress string) error {
 	m.ctrl.T.Helper()
@@ -926,6 +940,20 @@ func (m *MockHostManagerInterface) RemovePersistPFNameUdevRule(pfPciAddress stri
 func (mr *MockHostManagerInterfaceMockRecorder) RemovePersistPFNameUdevRule(pfPciAddress any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemovePersistPFNameUdevRule", reflect.TypeOf((*MockHostManagerInterface)(nil).RemovePersistPFNameUdevRule), pfPciAddress)
+}
+
+// RemoveServiceDropin mocks base method.
+func (m *MockHostManagerInterface) RemoveServiceDropin(service *types.Service) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveServiceDropin", service)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveServiceDropin indicates an expected call of RemoveServiceDropin.
+func (mr *MockHostManagerInterfaceMockRecorder) RemoveServiceDropin(service any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveServiceDropin", reflect.TypeOf((*MockHostManagerInterface)(nil).RemoveServiceDropin), service)
 }
 
 // RemoveSriovResult mocks base method.
