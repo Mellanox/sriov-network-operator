@@ -17,6 +17,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -123,6 +124,19 @@ func (s *service) EnableService(service *types.Service) error {
 	return err
 }
 
+// ReloadServiceDaemon reloads the systemd daemon on the host to pick up changes in unit files
+func (s *service) ReloadServiceDaemon() error {
+	// Change root dir
+	exit, err := s.utilsHelper.Chroot(consts.Chroot)
+	if err != nil {
+		return err
+	}
+	defer exit()
+
+	_, _, err = s.utilsHelper.RunCommand("systemctl", "daemon-reload")
+	return err
+}
+
 // CompareServices returns true if serviceA needs update(doesn't contain all fields from service B)
 func (s *service) CompareServices(serviceA, serviceB *types.Service) (bool, error) {
 	optsA, err := unit.DeserializeOptions(strings.NewReader(serviceA.Content))
@@ -195,6 +209,17 @@ func (s *service) WriteServiceDropin(service *types.Service) error {
 		return err
 	}
 	return os.WriteFile(path.Join(consts.Chroot, service.Path), []byte(service.Content), 0o644)
+}
+
+// RemoveServiceDropin removes the drop-in file for service. A missing drop-in is
+// not an error. The counterpart of WriteServiceDropin, used when the operator no
+// longer has anything to configure for the service.
+func (s *service) RemoveServiceDropin(service *types.Service) error {
+	err := os.Remove(path.Join(consts.Chroot, service.Path))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // ReadServiceManifestFile reads service file
