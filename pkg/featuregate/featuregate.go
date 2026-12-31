@@ -34,6 +34,7 @@ var DefaultFeatureStates = map[string]bool{
 	consts.BlockDevicePluginUntilConfiguredFeatureGate: true,
 	consts.MellanoxFirmwareResetFeatureGate:            true,
 	consts.DynamicResourceAllocationFeatureGate:        false, // Default: use device plugin
+	consts.SkipKernelArgsConfigurationFeatureGate:      false, // Default: operator manages kernel args
 }
 
 // FeatureGate provides methods to check state of the feature
