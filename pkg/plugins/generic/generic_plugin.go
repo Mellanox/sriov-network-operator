@@ -265,13 +265,7 @@ func (p *GenericPlugin) Apply() error {
 		p.DesireState.Status.Interfaces, p.skipVFConfiguration); err != nil {
 		// Catch the "cannot allocate memory" error and try to use PCI realloc
 		if errors.Is(err, syscall.ENOMEM) {
-			if skipKernelArgsConfiguration() {
-				log.Log.Info("WARNING: generic plugin Apply(): failed to allocate memory while configuring SR-IOV interfaces, "+
-					"kernel arg may be required but kernel args configuration is skipped",
-					"karg", consts.KernelArgPciRealloc, "featureGate", consts.SkipKernelArgsConfigurationFeatureGate)
-			} else {
-				p.enableDesiredKernelArgs(consts.KernelArgPciRealloc)
-			}
+			p.enableDesiredKernelArgs(consts.KernelArgPciRealloc)
 		}
 		return err
 	}
@@ -343,62 +337,18 @@ func (p *GenericPlugin) disableDesiredKernelArgs(karg string) {
 }
 
 // shouldUpdateKernelArgs returns true if the DesiredKernelArgs state is not equal to the running kernel args in the system
-// When the skipKernelArgsConfiguration feature gate is enabled the operator doesn't manage kernel args, so false is returned.
 func (p *GenericPlugin) shouldUpdateKernelArgs() (bool, error) {
-	if skipKernelArgsConfiguration() {
-		return false, nil
-	}
-
-	mismatches, err := p.kernelArgsMismatches()
+	kargs, err := p.helpers.GetCurrentKernelArgs()
 	if err != nil {
 		return false, err
 	}
-	return len(mismatches) > 0, nil
-}
 
-// skipKernelArgsConfiguration returns true if the operator must not modify the kernel args.
-// The feature gate can change at runtime so it is evaluated on every call.
-func skipKernelArgsConfiguration() bool {
-	return vars.FeatureGate.IsEnabled(consts.SkipKernelArgsConfigurationFeatureGate)
-}
-
-// kernelArgsMismatches returns the kernel args which state in the running kernel cmdline
-// doesn't match the DesiredKernelArgs state. The returned map value is the desired state.
-func (p *GenericPlugin) kernelArgsMismatches() (map[string]bool, error) {
-	kargs, err := p.helpers.GetCurrentKernelArgs()
-	if err != nil {
-		return nil, err
-	}
-
-	mismatches := map[string]bool{}
-	for karg, kargState := range p.DesiredKernelArgs {
+	for karg := range p.DesiredKernelArgs {
 		if p.shouldUpdateKernelArg(kargs, karg) {
-			mismatches[karg] = kargState
+			return true, nil
 		}
 	}
-	return mismatches, nil
-}
-
-// warnOnKernelArgsMismatch logs a warning for every kernel arg that doesn't match the desired state.
-// It is used instead of the kernel args modification when the skipKernelArgsConfiguration feature gate is enabled.
-func (p *GenericPlugin) warnOnKernelArgsMismatch() error {
-	mismatches, err := p.kernelArgsMismatches()
-	if err != nil {
-		return err
-	}
-
-	for karg, desired := range mismatches {
-		if desired {
-			log.Log.Info("WARNING: generic plugin: kernel arg is required but missing in /proc/cmdline, "+
-				"kernel args configuration is skipped, please configure it manually",
-				"karg", karg, "featureGate", consts.SkipKernelArgsConfigurationFeatureGate)
-		} else {
-			log.Log.Info("WARNING: generic plugin: kernel arg is not desired but present in /proc/cmdline, "+
-				"kernel args configuration is skipped, please remove it manually",
-				"karg", karg, "featureGate", consts.SkipKernelArgsConfigurationFeatureGate)
-		}
-	}
-	return nil
+	return false, nil
 }
 
 // shouldUpdateKernelArg returns true if the desired state of a particular kernel arg
@@ -562,14 +512,6 @@ func (p *GenericPlugin) needRebootNode(state *sriovnetworkv1.SriovNetworkNodeSta
 	err := p.configRdmaKernelArg(state)
 	if err != nil {
 		return false, err
-	}
-
-	if skipKernelArgsConfiguration() {
-		if err = p.warnOnKernelArgsMismatch(); err != nil {
-			log.Log.Error(err, "generic-plugin needRebootNode(): failed to verify the kernel arguments")
-			return false, err
-		}
-		return false, nil
 	}
 
 	needReboot, err = p.syncDesiredKernelArgs()
